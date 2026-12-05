@@ -1,8 +1,11 @@
 # syntax=docker/dockerfile:1
-# Go version: keep in sync with the toolchain line in go.mod and the CI
-# workflow (.github/workflows/image.yml).
-FROM golang:1.27.1-alpine3.24 AS build
+# Go version is derived from go.mod (never hardcoded here).
+# CI passes --build-arg GO_VERSION=<ver> read from go.mod; local builds
+# without it use golang:alpine3.24 and GOTOOLCHAIN=auto honors go.mod.
+ARG GO_VERSION
+FROM golang:${GO_VERSION:+$GO_VERSION-}alpine3.24 AS build
 WORKDIR /src
+ENV GOTOOLCHAIN=auto
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
