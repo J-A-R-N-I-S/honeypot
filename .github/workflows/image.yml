@@ -1,4 +1,3 @@
-# Copy over .github/workflows/image.yml (needs workflow-scope token / GitHub UI).
 # After Hub push, updates deploy/release.json so the website Sensor veraltet
 # tracker follows Docker Hub (VERSION=$GITHUB_SHA short id).
 name: image
@@ -7,6 +6,10 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore:
+      - "deploy/release.json"
+  pull_request:
+    branches: [main]
     paths-ignore:
       - "deploy/release.json"
   workflow_dispatch:
@@ -28,6 +31,7 @@ jobs:
 
   dockerhub:
     needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
