@@ -22,10 +22,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check Go version single source
+        run: sh scripts/check-go-version.sh
       - uses: actions/setup-go@v5
         with:
-          # keep in sync with the toolchain line in go.mod and the Dockerfile
-          go-version: "1.27.1"
+          go-version-file: go.mod
       - run: go vet ./...
       - run: go test ./...
 
@@ -43,6 +44,16 @@ jobs:
           registry: docker.io
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Read Go version from go.mod
+        id: go_version
+        run: |
+          set -euo pipefail
+          ver=$(awk '
+            /^toolchain[[:space:]]+go[0-9]/ { sub(/^go/, "", $2); tc = $2 }
+            /^go[[:space:]]+[0-9]/          { gv = $2 }
+            END { v = (tc != "" ? tc : gv); if (v == "") exit 1; print v }
+          ' go.mod)
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
       - name: Tags
         id: meta
         run: |
@@ -63,7 +74,9 @@ jobs:
           push: true
           platforms: linux/amd64
           provenance: false
-          build-args: VERSION=${{ github.sha }}
+          build-args: |
+            VERSION=${{ github.sha }}
+            GO_VERSION=${{ steps.go_version.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
       - name: Point deploy/release.json at published Hub build
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
