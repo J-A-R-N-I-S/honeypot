@@ -93,7 +93,7 @@ Needs bind rights for :22 / :23 (root or `cap_net_bind_service`).
 | `HTTP_CONTAINER_PORT` | no | `8080` |
 | `SSH_SERVER_VERSION` | no | per-install pick, see [SSH identification string](#ssh-identification-string) |
 | `CONFIG_CACHE_PATH` | no | `/var/lib/jarnis-honeypot/config.json` (`off` disables the cache) |
-| `JARNIS_API_FALLBACK_IP` | no | `116.204.196.220` (`off` disables), see [Startup and offline behaviour](#startup-and-offline-behaviour) |
+| `JARNIS_API_FALLBACK_IP` | no | `<server-ip>` (`off` disables), see [Startup and offline behaviour](#startup-and-offline-behaviour) |
 
 API URL, honeypot ID and poll interval come from JARNIS — do not set them on the container.
 
@@ -107,7 +107,7 @@ Port changes need a recreate. Banner and design changes apply on the next poll (
 
 **Config cache.** Every successful fetch whose content changed is written to the cache atomically (temp file + rename, fsync) with mode `0600` in a `0700` directory; a looser mode found at startup is tightened to `0600`. The cache contains only the sensor config from JARNIS: name, status, poll interval, per-service ports, banners, SSH identification override and HTTP designs (HTML/CSS). It does **not** contain the honeypot ID (the sensor identity always comes from a live fetch, so a state volume reused with a new token cannot pin an old ID), `HONEYPOT_TOKEN` or captured credentials. It lives on the state volume next to the SSH host key; without the volume the sensor still runs but cannot cache (logged once, and again only after the cache became writable and failed anew).
 
-**API address.** The API is reached as `https://jarnis.io/api` by normal DNS. Only if resolving or connecting by name fails is the fallback IP `116.204.196.220` dialed (for networks whose firewall blocks public DNS). TLS is still verified against `jarnis.io`, so the fallback cannot redirect traffic to anyone else — a stale IP only makes the fallback fail. Set `JARNIS_API_FALLBACK_IP` to another IP, or to `off` to disable the fallback.
+**API address.** The API is reached as `https://jarnis.io/api` by normal DNS. Only if resolving or connecting by name fails is the fallback IP `<server-ip>` dialed (for networks whose firewall blocks public DNS). TLS is still verified against `jarnis.io`, so the fallback cannot redirect traffic to anyone else — a stale IP only makes the fallback fail. Set `JARNIS_API_FALLBACK_IP` to another IP, or to `off` to disable the fallback.
 
 ## SSH identification string
 
