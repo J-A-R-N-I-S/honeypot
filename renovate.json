@@ -1,0 +1,42 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Multi-arch index digest of golang:<go.mod toolchain>-alpine3.24, stored in ARG GOLANG_DIGEST so the Dockerfile does not hardcode the Go version.",
+      "managerFilePatterns": ["/^Dockerfile$/"],
+      "matchStrings": [
+        "ARG GOLANG_DIGEST=(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker",
+      "depNameTemplate": "golang",
+      "packageNameTemplate": "golang",
+      "currentValueTemplate": "1.27.4-alpine3.24"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Bump Docker base images and Go modules.",
+      "matchDatasources": ["docker", "gomod"],
+      "enabled": true
+    },
+    {
+      "description": "Keep Docker image references digest-pinned.",
+      "matchDatasources": ["docker"],
+      "pinDigests": true
+    },
+    {
+      "description": "Refresh only the digest of the go.mod toolchain tag. Do not select a newer Go from Docker tags.",
+      "matchManagers": ["custom.regex"],
+      "matchDepNames": ["golang"],
+      "followTag": "1.27.4-alpine3.24"
+    },
+    {
+      "description": "The golang digest build-arg is updated by custom.regex. The dockerfile manager owns alpine.",
+      "matchManagers": ["dockerfile"],
+      "matchDepNames": ["golang"],
+      "enabled": false
+    }
+  ]
+}
