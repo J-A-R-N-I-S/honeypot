@@ -19,8 +19,15 @@ import (
 	"time"
 )
 
-// Version is the image/build id (ldflags). Old binaries stay "0.1".
-var Version = "0.1"
+// Version is the binary build id, set at link time:
+//
+//	-ldflags "-X github.com/j-a-r-n-i-s/honeypot/internal/jarnis.Version=<id>"
+//
+// The image Dockerfile passes ARG VERSION (default dev) and keeps the first
+// 12 characters, the same short id deploy/release.json publishes. A build
+// that does not set the variable stays "dev" (local go build, or an image
+// built without --build-arg VERSION).
+var Version = "dev"
 
 // processStartedAt is this Go process start time.
 // It is NOT host or Docker daemon uptime: a container recreate or process
@@ -55,12 +62,18 @@ func ProcessUptimeSeconds() int {
 	return sec
 }
 
-func AgentString() string {
+// ReportedVersion is the build id sent on the config poll and on credential
+// check-in. A blank link-time value (ldflags -X …Version=) is "dev".
+func ReportedVersion() string {
 	v := strings.TrimSpace(Version)
 	if v == "" {
-		v = "0.1"
+		return "dev"
 	}
-	return "jarnis-honeypot/" + v
+	return v
+}
+
+func AgentString() string {
+	return "jarnis-honeypot/" + ReportedVersion()
 }
 
 // Client talks to the JARNIS control plane (config poll + credential backhaul).
@@ -149,6 +162,7 @@ type CredEvent struct {
 	PublicIP   string         `json:"publicIp,omitempty"`
 	UserAgent  string         `json:"userAgent,omitempty"`
 	SessionID  string         `json:"sessionId,omitempty"`
+	Version    string         `json:"version,omitempty"`
 	EventType  string         `json:"eventType"`
 	Summary    string         `json:"summary,omitempty"`
 	Raw        map[string]any `json:"raw,omitempty"`
@@ -273,6 +287,8 @@ func (c *Client) FetchConfig() (*Config, error) {
 	started := ProcessStartedAtRFC3339()
 	q.Set("bootTime", started)
 	q.Set("processStartedAt", started)
+	// Binary build id. Unknown query keys are ignored by older Hubs.
+	q.Set("version", ReportedVersion())
 	u.RawQuery = q.Encode()
 	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -379,6 +395,7 @@ func (c *Client) PostCredential(ev CredEvent) error {
 	if ev.EventType == "" {
 		ev.EventType = "login_attempt"
 	}
+	ev.Version = ReportedVersion()
 	if ev.PublicIP == "" {
 		if ip := getCachedPublicIP(); ip != "" {
 			ev.PublicIP = ip
