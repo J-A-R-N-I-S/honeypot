@@ -207,7 +207,7 @@ Report issues via GitHub Security Advisories on this repository.
 
 ## Release pointer (Sensor veraltet)
 
-After each successful Hub publish, CI updates [`deploy/release.json`](deploy/release.json) with the 12-char build id baked into the image (`VERSION=$GITHUB_SHA`). The JARNIS website reads this file so **SENSOR VERALTET** tracks Docker Hub, not a stale GHCR `/etc` pin.
+After each successful Hub publish, CI updates [`deploy/release.json`](deploy/release.json) with the 12-char build id baked into the image (`VERSION=$GITHUB_SHA`). The JARNIS website reads this file so **SENSOR VERALTET** tracks Docker Hub, not a stale GHCR `/etc` pin. That same id is sent as `version` on every config poll (query) and credential check-in (JSON body); a binary built without it sends `dev`.
 
 ## Auto-update (Docker Hub)
 

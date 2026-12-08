@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -63,6 +64,11 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("jarnis-hp ")
 
+	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "-version" || os.Args[1] == "version") {
+		fmt.Println(jarnis.ReportedVersion())
+		os.Exit(0)
+	}
+
 	// Docker HEALTHCHECK (P31): `jarnis-honeypot healthcheck` only reads the
 	// heartbeat file; it never connects to the decoy ports (that would be
 	// reported as an attack from 127.0.0.1).
@@ -86,6 +92,8 @@ func main() {
 		log.Printf("unhealthy: %v", err)
 		os.Exit(1)
 	}
+
+	log.Printf("version %s", jarnis.ReportedVersion())
 
 	token := tokenFromEnv()
 	if !validToken(token) {
