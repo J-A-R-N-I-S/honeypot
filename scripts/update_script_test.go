@@ -245,3 +245,280 @@ func TestRollbackLeavesStoppedContainerStopped(t *testing.T) {
 		t.Fatalf("old sensor: name=%s running=%s\n%s", h.field("old1", "name"), h.field("old1", "running"), out)
 	}
 }
+
+func (h *stubHost) setFile(id, name, content string) {
+	h.t.Helper()
+	if err := os.WriteFile(filepath.Join(h.state, "c", id, name), []byte(content), 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *stubHost) containerIDs() []string {
+	h.t.Helper()
+	ents, err := os.ReadDir(filepath.Join(h.state, "c"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	ids := make([]string, 0, len(ents))
+	for _, e := range ents {
+		if e.IsDir() {
+			ids = append(ids, e.Name())
+		}
+	}
+	return ids
+}
+
+// Issue #22: a paused sensor (Running=true, Paused=true) is recreated onto
+// the new image and left stopped, the same as a sensor that was stopped.
+func TestPausedSensorIsRecreatedButNotStarted(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+	h.setFile("old1", "paused", "true\n")
+
+	code, out := h.run()
+	if code != 0 || !strings.Contains(out, "left stopped") || !strings.Contains(out, "paused") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	ids := h.containerIDs()
+	if len(ids) != 1 || ids[0] == "old1" {
+		t.Fatalf("containers: %v\n%s", ids, out)
+	}
+	id := ids[0]
+	if h.field(id, "name") != "jarnis-honeypot" || h.field(id, "image") != "sha256:new" || h.field(id, "running") != "false" {
+		t.Fatalf("new container: name=%s image=%s running=%s", h.field(id, "name"), h.field(id, "image"), h.field(id, "running"))
+	}
+	if strings.Contains("\n"+h.calls(), "\nstart ") {
+		t.Fatalf("updater started a paused sensor; calls:\n%s", h.calls())
+	}
+}
+
+// Issue #22: the up-to-date check must not treat a paused sensor as running.
+func TestPausedUpToDateSensorFailsUnlessAllowed(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("c1", "jarnis-honeypot", "sha256:new", true)
+	h.setFile("c1", "paused", "true\n")
+
+	code, out := h.run()
+	if code == 0 || !strings.Contains(out, "NOT running") || !strings.Contains(out, "paused") || strings.Contains(out, "up to date jarnis-honeypot") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	if h.field("c1", "running") != "true" {
+		t.Fatal("up-to-date check must not stop or start a paused sensor")
+	}
+	code, out = h.run("ALLOW_STOPPED=1")
+	if code != 0 || !strings.Contains(out, "ALLOW_STOPPED=1") || !strings.Contains(out, "paused") {
+		t.Fatalf("ALLOW_STOPPED=1: code=%d\n%s", code, out)
+	}
+}
+
+// Issue #22: rolling back a paused sensor must not start it.
+func TestPausedRollbackDoesNotStartSensor(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+	h.setFile("old1", "paused", "true\n")
+
+	code, out := h.run("STUB_CREATE_FAIL=1")
+	if code == 0 || !strings.Contains(out, "previous container jarnis-honeypot restored") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	if h.field("old1", "name") != "jarnis-honeypot" || h.field("old1", "running") != "false" {
+		t.Fatalf("paused sensor after rollback: name=%s running=%s\n%s", h.field("old1", "name"), h.field("old1", "running"), out)
+	}
+	if strings.Contains("\n"+h.calls(), "\nstart ") {
+		t.Fatalf("rollback started a paused sensor; calls:\n%s", h.calls())
+	}
+}
+
+// Issue #22: a stopped sensor with no state mount keeps the previous
+// container when the host-key copy fails. The previous container stays
+// under <name>.jarnis-prev.<pid> and the run exits non-zero.
+func TestStoppedKeyCopyFailureKeepsPreviousContainer(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", false)
+	h.setFile("old1", "mounts", "")
+
+	code, out := h.run()
+	if code == 0 || !strings.Contains(out, "host key") || !strings.Contains(out, "not removed") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(h.state, "c", "old1")); err != nil {
+		t.Fatalf("previous container was removed\n%s", out)
+	}
+	name := h.field("old1", "name")
+	if !strings.HasPrefix(name, "jarnis-honeypot.jarnis-prev.") {
+		t.Fatalf("previous container name %q\n%s", name, out)
+	}
+	for _, line := range strings.Split(h.calls(), "\n") {
+		if strings.HasPrefix(line, "rm ") {
+			t.Fatalf("docker rm of the previous container: %q\n%s", line, out)
+		}
+	}
+}
+
+func assertCommitSignalKeptNewContainer(t *testing.T, h *stubHost, code int, out string, wantRunning string) {
+	t.Helper()
+	if code == 0 || !strings.Contains(out, "interrupted") || strings.Contains(out, "restoring") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	var prev, fresh string
+	for _, id := range h.containerIDs() {
+		switch {
+		case strings.Contains(h.field(id, "name"), ".jarnis-prev."):
+			prev = id
+		case h.field(id, "image") == "sha256:new":
+			fresh = id
+		}
+	}
+	if prev == "" || fresh == "" {
+		t.Fatalf("prev=%q fresh=%q containers=%v\n%s", prev, fresh, h.containerIDs(), out)
+	}
+	if h.field(fresh, "name") != "jarnis-honeypot" || h.field(fresh, "running") != wantRunning {
+		t.Fatalf("new container name=%s running=%s", h.field(fresh, "name"), h.field(fresh, "running"))
+	}
+	if h.field(prev, "image") == "sha256:new" {
+		t.Fatal("previous container was replaced")
+	}
+}
+
+// Issue #22: a signal between clearing RB_OLD/RB_NEW/RB_TOKEN and clearing
+// RB_NAME must not roll the new container back. Running path.
+func TestSignalDuringRunningCommitDoesNotRollBack(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+	code, out := h.run("STUB_SIGNAL_AT=commit")
+	assertCommitSignalKeptNewContainer(t, h, code, out, "true")
+}
+
+// Issue #22: same commit-order gap on the stopped path.
+func TestSignalDuringStoppedCommitDoesNotRollBack(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", false)
+	code, out := h.run("STUB_SIGNAL_AT=commit")
+	assertCommitSignalKeptNewContainer(t, h, code, out, "false")
+	if strings.Contains("\n"+h.calls(), "\nstart ") {
+		t.Fatalf("stopped commit must not start the sensor; calls:\n%s", h.calls())
+	}
+}
+
+// Issue #22: rollback() clears the rollback ids before RB_NAME. A signal
+// in that gap must not enter rollback a second time.
+func TestSignalDuringRollbackDoesNotReenter(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+	code, out := h.run("STUB_CREATE_FAIL=1", "STUB_SIGNAL_AT=commit")
+	if code == 0 || !strings.Contains(out, "interrupted") || strings.Contains(out, "restoring") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	if h.field("old1", "name") != "jarnis-honeypot" || h.field("old1", "running") != "true" {
+		t.Fatalf("old sensor: name=%s running=%s\n%s", h.field("old1", "name"), h.field("old1", "running"), out)
+	}
+}
+
+// Issue #22: the Safe replace paragraph distinguishes a running sensor
+// (HEALTH_WAIT) from a stopped one (no health gate).
+func TestReadmeSafeReplaceDistinguishesStoppedSensors(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "**Safe replace**:"
+	i := strings.Index(string(b), marker)
+	if i < 0 {
+		t.Fatal("Safe replace bullet missing")
+	}
+	rest := string(b)[i:]
+	bullet := rest
+	if j := strings.Index(rest, "\n- "); j > 0 {
+		bullet = rest[:j]
+	}
+	if !strings.Contains(bullet, "HEALTH_WAIT") || !strings.Contains(bullet, "stopped") || !strings.Contains(strings.ToLower(bullet), "no health gate") {
+		t.Fatalf("Safe replace bullet must distinguish running and stopped sensors:\n%s", bullet)
+	}
+}
+
+func (h *stubHost) prepareNoStateMount(id, name, image string, running bool) {
+	h.t.Helper()
+	h.addContainer(id, name, image, running)
+	h.setFile(id, "mounts", "")
+}
+
+// Issue #22: rollback removes a state volume only when this run created it
+// and it is still empty and unused.
+func TestRollbackRemovesNewEmptyStateVolume(t *testing.T) {
+	h := newStubHost(t)
+	h.prepareNoStateMount("old1", "jarnis-honeypot", "sha256:old", true)
+	vol := filepath.Join(h.state, "v", "jarnis-honeypot-state")
+
+	code, out := h.run("STUB_START_FAIL=1")
+	if code == 0 || !strings.Contains(out, "removed empty state volume") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	if h.field("old1", "name") != "jarnis-honeypot" || h.field("old1", "running") != "true" {
+		t.Fatalf("old sensor not restored\n%s", out)
+	}
+	if _, err := os.Stat(vol); !os.IsNotExist(err) {
+		t.Fatalf("empty volume created by this run still present: %v\n%s", err, out)
+	}
+}
+
+// Issue #22: a state volume that already existed is never removed.
+func TestRollbackKeepsPreexistingStateVolume(t *testing.T) {
+	h := newStubHost(t)
+	h.prepareNoStateMount("old1", "jarnis-honeypot", "sha256:old", true)
+	vol := filepath.Join(h.state, "v", "jarnis-honeypot-state")
+	if err := os.MkdirAll(vol, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out := h.run("STUB_START_FAIL=1")
+	if code == 0 || !strings.Contains(out, "existed before this run") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	if _, err := os.Stat(vol); err != nil {
+		t.Fatalf("pre-existing volume was removed: %v\n%s", err, out)
+	}
+	for _, line := range strings.Split(h.calls(), "\n") {
+		if strings.HasPrefix(line, "volume rm ") {
+			t.Fatalf("docker volume rm on a pre-existing volume: %q\n%s", line, out)
+		}
+	}
+}
+
+// Issue #22: a state volume this run created is kept when it is not empty.
+func TestRollbackKeepsNonEmptyStateVolume(t *testing.T) {
+	h := newStubHost(t)
+	h.prepareNoStateMount("old1", "jarnis-honeypot", "sha256:old", true)
+	vol := filepath.Join(h.state, "v", "jarnis-honeypot-state")
+
+	code, out := h.run("STUB_START_FAIL=1", "STUB_VOLUME_NONEMPTY=1")
+	if code == 0 || !strings.Contains(out, "not empty") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(vol, "ssh_host_ecdsa")); err != nil {
+		t.Fatalf("non-empty volume was removed: %v\n%s", err, out)
+	}
+	for _, line := range strings.Split(h.calls(), "\n") {
+		if strings.HasPrefix(line, "volume rm ") {
+			t.Fatalf("docker volume rm on a non-empty volume: %q\n%s", line, out)
+		}
+	}
+}
+
+// Issue #22: rollback must not remove the original container when `docker ps`
+// returns a short id and RB_OLD is the full id.
+func TestRollbackComparesFullContainerIDs(t *testing.T) {
+	h := newStubHost(t)
+	const fullID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	h.addContainer(fullID, "jarnis-honeypot", "sha256:old", true)
+
+	code, out := h.run("STUB_CREATE_FAIL_LEAVE=1", "STUB_PS_FILTER_SHORT=1", "STUB_MIRROR_RUN_LABEL=1")
+	if code == 0 || !strings.Contains(out, "removed half-created container") || !strings.Contains(out, "previous container jarnis-honeypot restored") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(h.state, "c", fullID)); err != nil {
+		t.Fatalf("original container was removed\n%s", out)
+	}
+	if h.field(fullID, "name") != "jarnis-honeypot" || h.field(fullID, "running") != "true" {
+		t.Fatalf("original container: name=%s running=%s\n%s", h.field(fullID, "name"), h.field(fullID, "running"), out)
+	}
+}

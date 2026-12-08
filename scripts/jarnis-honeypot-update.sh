@@ -27,17 +27,22 @@
 # recreates (jarnis-honeypot-state for the container named jarnis-honeypot,
 # jarnis-honeypot-state-<name> for any other container).
 #
-# Safety: one run at a time (flock on $LOCK_FILE). The old container is only
-# removed after the new one has been running for $HEALTH_WAIT seconds (min 3)
-# without a restart; a sensor that was stopped is recreated but not started
-# (no health gate). Otherwise, on any error, or on SIGHUP/SIGINT/SIGTERM, the
-# old container (tracked by ID, never by name) is restarted by ID (if it was
-# running) and renamed back where possible; the log and exit code say whether
-# the restore fully succeeded.
+# Safety: one run at a time (flock on $LOCK_FILE). A running sensor's old
+# container is only removed after the new one has been running for
+# $HEALTH_WAIT seconds (min 3) without a restart. A sensor that was stopped
+# or paused is recreated but not started (no health gate); paused counts as
+# not running. If that sensor had no state volume and the SSH host key could
+# not be copied, the previous container is kept under its .jarnis-prev name
+# and the run fails. Otherwise, on any error, or on SIGHUP/SIGINT/SIGTERM, the
+# old container (tracked by ID, never by name) is restarted by ID (only if it
+# was running and not paused) and renamed back where possible; the log and
+# exit code say whether the restore fully succeeded. A state volume this run
+# created is removed on rollback only when it did not exist before and is
+# still empty and unused.
 # Exit status: 0 = every matching container is up to date and running,
 # recreated or skipped by policy; 1 = at least one recreate failed, or a
-# container with the current image is not running (see the log; set
-# ALLOW_STOPPED=1 for sensors that are stopped on purpose).
+# container with the current image is not running or is paused (see the log;
+# set ALLOW_STOPPED=1 for sensors that are stopped or paused on purpose).
 # CLI: -h/--help prints usage and exits 0 with no Docker or network action.
 #      Unknown arguments print a message on stderr and exit 2, with no action.
 #      --dry-run shows what a real run would do (inspect only; no pull or recreate).
@@ -259,8 +264,77 @@ RB_OLD=""         # original container ID (set once it has been stopped)
 RB_NEW=""         # ID of the container created by this run
 RB_WAS_RUNNING=0
 RB_TOKEN=""       # value of the com.jarnis.update-run label of this recreate
+RB_VOL=""         # state volume added because the sensor had no state mount
+RB_VOL_CREATED=0  # 1 only when RB_VOL did not exist before this recreate
 RUN_SEQ=0
 WORKDIR=""
+
+# 0 when $1 and $2 are the same container. Ids may be short or full;
+# docker ps -q is short, while an id captured earlier may be the full
+# inspect id. Empty $2 is not a match.
+same_container() {
+    [ -n "$2" ] || return 1
+    _sc_a=$(docker inspect --format '{{.Id}}' "$1" 2>/dev/null || true)
+    _sc_b=$(docker inspect --format '{{.Id}}' "$2" 2>/dev/null || true)
+    [ -n "$_sc_a" ] && [ "$_sc_a" = "$_sc_b" ]
+}
+
+# 0 when the container's state directory has a file (or could not be read).
+# 1 only when it was read and contains nothing but directories.
+state_volume_has_files() {
+    _sv_tar="$WORKDIR/volcheck.tar"
+    rm -f "$_sv_tar"
+    if ! docker cp "$1:${STATE_DIR}" - >"$_sv_tar" 2>/dev/null; then
+        return 0
+    fi
+    if [ ! -s "$_sv_tar" ]; then
+        return 0
+    fi
+    if tar -tf "$_sv_tar" | grep -q '[^/]$'; then
+        return 0
+    fi
+    rm -f "$_sv_tar"
+    return 1
+}
+
+# Drop RB_VOL after the new container is gone. Never removes a volume that
+# already existed, still has files, or is still mounted.
+release_new_state_volume() {
+    [ -n "$RB_VOL" ] || return 0
+    if [ "$RB_VOL_CREATED" != 1 ]; then
+        log "leaving state volume $RB_VOL — it existed before this run"
+        return 0
+    fi
+    if [ "${_vol_keep:-0}" = 1 ]; then
+        log "leaving state volume $RB_VOL — not empty"
+        return 0
+    fi
+    _rel_inuse=$(docker ps -aq --filter "volume=$RB_VOL" 2>/dev/null || true)
+    if [ -n "$_rel_inuse" ]; then
+        log "leaving state volume $RB_VOL — still in use"
+        return 0
+    fi
+    if docker volume rm "$RB_VOL" >/dev/null 2>&1; then
+        log "removed empty state volume $RB_VOL created by this run"
+    else
+        log "WARNING: could not remove empty state volume $RB_VOL created by this run"
+    fi
+}
+
+# IDs first, RB_NAME last. on_signal restores only while an ID is set, so a
+# signal in the gap must not roll back a recreate that has already committed.
+# The inspect is the command boundary between the two steps.
+finish_rollback_state() {
+    _fr_name=$RB_NAME
+    RB_OLD=""
+    RB_NEW=""
+    RB_TOKEN=""
+    docker inspect --format '{{.State.JarnisCommit}}' "$_fr_name" >/dev/null 2>&1 || true
+    RB_NAME=""
+    RB_WAS_RUNNING=0
+    RB_VOL=""
+    RB_VOL_CREATED=0
+}
 
 # Returns 0 only if the original container is back under its name (and
 # running, if it was running before). If it was running, it is restarted by
@@ -268,18 +342,31 @@ WORKDIR=""
 # the wrong name) instead of staying silently stopped.
 rollback() {
     rb_ok=0
+    _vol_keep=0
+    if [ "$RB_VOL_CREATED" = 1 ] && [ -n "$RB_VOL" ] && [ -n "$RB_NEW" ]; then
+        if state_volume_has_files "$RB_NEW"; then
+            _vol_keep=1
+        fi
+    fi
     if [ -n "$RB_NEW" ]; then
         docker rm -f "$RB_NEW" >/dev/null 2>&1 || log "WARNING: could not remove new container $RB_NEW"
     elif [ -n "$RB_TOKEN" ]; then
         # docker create failed half-way: a container carrying this recreate's
         # unique label may still hold the name and block the rename back.
+        # Compare full ids: `docker ps -q` is a short id, RB_OLD may be full.
         for half in $(docker ps -aq --filter "label=com.jarnis.update-run=$RB_TOKEN" 2>/dev/null || true); do
-            if [ "$half" != "$RB_OLD" ]; then
-                if docker rm -f "$half" >/dev/null 2>&1; then
-                    log "removed half-created container $half"
-                else
-                    log "WARNING: could not remove half-created container $half"
+            if same_container "$half" "$RB_OLD"; then
+                continue
+            fi
+            if [ "$RB_VOL_CREATED" = 1 ] && [ -n "$RB_VOL" ]; then
+                if state_volume_has_files "$half"; then
+                    _vol_keep=1
                 fi
+            fi
+            if docker rm -f "$half" >/dev/null 2>&1; then
+                log "removed half-created container $half"
+            else
+                log "WARNING: could not remove half-created container $half"
             fi
         done
     fi
@@ -307,11 +394,8 @@ rollback() {
             fi
         fi
     fi
-    RB_NAME=""
-    RB_OLD=""
-    RB_NEW=""
-    RB_TOKEN=""
-    RB_WAS_RUNNING=0
+    release_new_state_volume
+    finish_rollback_state
     return "$rb_ok"
 }
 
@@ -325,7 +409,7 @@ restore_previous() {
     fi
 }
 
-# shellcheck disable=SC2329  # invoked via trap
+# shellcheck disable=SC2329,SC2317  # invoked via trap
 cleanup() {
     _cleanup_rc=$?
     if [ -n "$WORKDIR" ]; then
@@ -337,7 +421,7 @@ cleanup() {
     return "$_cleanup_rc"
 }
 
-# shellcheck disable=SC2329  # invoked via trap
+# shellcheck disable=SC2329,SC2317  # invoked via trap
 on_signal() {
     trap - HUP INT TERM
     if [ -n "$RB_OLD" ] || [ -n "$RB_NEW" ]; then
@@ -514,6 +598,9 @@ recreate() {
     cid=$1
     cname=$2
     new_id=$3
+    RB_VOL=""
+    RB_VOL_CREATED=0
+    was_paused=0
 
     if ! ports=$(published_ports "$cid"); then
         log "skip $cname — docker inspect (ports) failed"
@@ -565,7 +652,10 @@ recreate() {
         log "skip $cname — docker inspect (labels) failed"
         return 1
     fi
-    if ! running=$(docker inspect --format '{{.State.Running}}' "$cid"); then
+    # Running and Paused together: a paused container reports Running=true.
+    # Treat paused like stopped (recreate, do not start).
+    sensor_state=$(docker inspect --format '{{.State.Running}} {{.State.Paused}}' "$cid" 2>/dev/null || true)
+    if [ -z "$sensor_state" ]; then
         log "skip $cname — docker inspect (state) failed"
         return 1
     fi
@@ -575,6 +665,12 @@ recreate() {
         vol=$(default_state_volume "$cname")
         mounts="$mounts -v ${vol}:${STATE_DIR}"
         migrate_key=1
+        RB_VOL=$vol
+        if docker volume inspect "$vol" >/dev/null 2>&1; then
+            RB_VOL_CREATED=0
+        else
+            RB_VOL_CREATED=1
+        fi
         log "$cname has no mount on $STATE_DIR — adding volume $vol (keeps the SSH host key)"
     fi
 
@@ -584,7 +680,11 @@ recreate() {
     RUN_SEQ=$((RUN_SEQ + 1))
     RB_TOKEN="$(date +%s).$$.$RUN_SEQ"
     RB_WAS_RUNNING=0
-    [ "$running" = "true" ] && RB_WAS_RUNNING=1
+    was_paused=0
+    case "$sensor_state" in
+        "true false") RB_WAS_RUNNING=1 ;;
+        "true true") was_paused=1 ;;
+    esac
     if ! docker stop "$cid" >/dev/null; then
         log "abort $cname — docker stop failed, container left as is"
         if [ "$RB_WAS_RUNNING" = 1 ]; then
@@ -625,32 +725,41 @@ recreate() {
     if [ "$migrate_key" -eq 1 ]; then
         # Old container without a state mount: if it was not --read-only,
         # its host key sits in its writable layer. Seed the new volume so
-        # the fingerprint does not change. Best effort; a fresh volume that
-        # stays empty makes the sensor generate (and now persist) a key.
+        # the fingerprint does not change. On the running path this is best
+        # effort (a fresh volume makes the sensor generate and persist a
+        # key). On the stopped/paused path the previous container is the
+        # only copy: keep it when the copy fails.
         keytar="$WORKDIR/key.tar"
         if docker cp "$cid:${STATE_DIR}/ssh_host_ecdsa" - >"$keytar" 2>/dev/null \
             && [ -s "$keytar" ] \
             && docker cp - "$new_cid:${STATE_DIR}/" <"$keytar" 2>/dev/null; then
             log "carried SSH host key from $cname into the state volume"
         else
+            if [ "$RB_WAS_RUNNING" != 1 ]; then
+                log "ERROR: $cname — SSH host key copy failed; keeping previous container $old (not removed)"
+                rm -f "$keytar"
+                finish_rollback_state
+                return 1
+            fi
             log "no persisted SSH host key in $cname — a new key is generated once and kept from now on"
         fi
         rm -f "$keytar"
     fi
 
     if [ "$RB_WAS_RUNNING" != 1 ]; then
-        # The original was stopped: never start a stopped sensor. Keep the
-        # new container created but stopped (no health gate — nothing runs)
-        # and commit. The next run sees it with the current image and
-        # applies the ALLOW_STOPPED check.
-        RB_NAME=""
-        RB_OLD=""
-        RB_NEW=""
-        RB_TOKEN=""
+        # The original was stopped or paused: never start it. Keep the new
+        # container created but stopped (no health gate — nothing runs) and
+        # commit. The next run sees it with the current image and applies
+        # the ALLOW_STOPPED check.
+        finish_rollback_state
         if ! docker rm "$cid" >/dev/null; then
             log "WARNING: new $cname is created (stopped), but the previous container $cid could not be removed"
         fi
-        log "recreated $cname ($new_id) — left stopped, as it was"
+        if [ "$was_paused" = 1 ]; then
+            log "recreated $cname ($new_id) — left stopped (sensor was paused)"
+        else
+            log "recreated $cname ($new_id) — left stopped, as it was"
+        fi
         return 0
     fi
     if ! docker start "$new_cid" >/dev/null; then
@@ -668,13 +777,10 @@ recreate() {
         restore_previous
         return 1
     fi
-    # Healthy: commit. Clear the rollback state BEFORE touching the old
+    # Healthy: commit. Clear the rollback ids BEFORE touching the old
     # container, so a signal from here on never removes the new one.
-    RB_NAME=""
-    RB_OLD=""
-    RB_NEW=""
-    RB_TOKEN=""
-    RB_WAS_RUNNING=0
+    # RB_NAME is cleared last (see finish_rollback_state).
+    finish_rollback_state
     if ! docker rm "$cid" >/dev/null; then
         log "WARNING: new $cname is running, but the previous container $cid could not be removed"
     fi
@@ -781,17 +887,27 @@ for cid in $ids; do
     if [ "$old" = "$NEW" ]; then
         # A stopped sensor under the name (e.g. left by a failed restore)
         # must not pass as "up to date": warn and fail the run.
-        state=$(docker inspect --format '{{.State.Running}}' "$cid" 2>/dev/null || true)
-        if [ "$state" != "true" ]; then
+        # Paused reports Running=true. Same rule as a stopped sensor.
+        sensor_state=$(docker inspect --format '{{.State.Running}} {{.State.Paused}}' "$cid" 2>/dev/null || true)
+        if [ "$sensor_state" = "true false" ]; then
+            log "up to date $cname"
+            continue
+        fi
+        if [ "$sensor_state" = "true true" ]; then
             if [ "$ALLOW_STOPPED" = 1 ]; then
-                log "WARNING: $cname has the current image but is not running (ALLOW_STOPPED=1 — not failing)"
+                log "WARNING: $cname has the current image but is paused (ALLOW_STOPPED=1 — not failing)"
             else
-                log "ERROR: $cname has the current image but is NOT running — check 'docker ps -a' and start it (docker start $cname); set ALLOW_STOPPED=1 if it is stopped on purpose"
+                log "ERROR: $cname has the current image but is NOT running (paused) — check 'docker ps -a' and start it (docker start $cname); set ALLOW_STOPPED=1 if it is stopped on purpose"
                 stopped=$((stopped + 1))
             fi
             continue
         fi
-        log "up to date $cname"
+        if [ "$ALLOW_STOPPED" = 1 ]; then
+            log "WARNING: $cname has the current image but is not running (ALLOW_STOPPED=1 — not failing)"
+        else
+            log "ERROR: $cname has the current image but is NOT running — check 'docker ps -a' and start it (docker start $cname); set ALLOW_STOPPED=1 if it is stopped on purpose"
+            stopped=$((stopped + 1))
+        fi
         continue
     fi
     rc=0
