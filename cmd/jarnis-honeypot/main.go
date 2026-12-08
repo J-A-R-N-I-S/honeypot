@@ -252,8 +252,25 @@ func main() {
 	go poller.Run(context.Background())
 
 	go func() {
+		// Stats() is reported from this credential check-in loop. The first
+		// sample is logged at startup; later samples only when dropped
+		// changed, and at most once a minute, so a retry storm cannot flood
+		// the log. Each discard is also logged, rate-limited, inside the queue.
+		var (
+			logged     bool
+			loggedDrop int
+			nextStats  time.Time
+		)
 		for {
-			ev, ok := q.PopReady(time.Now())
+			now := time.Now()
+			n, dropped := q.Stats()
+			if !logged || (dropped != loggedDrop && !now.Before(nextStats)) {
+				log.Printf("queue check-in: queued=%d dropped=%d", n, dropped)
+				logged = true
+				loggedDrop = dropped
+				nextStats = now.Add(time.Minute)
+			}
+			ev, ok := q.PopReady(now)
 			if !ok {
 				time.Sleep(400 * time.Millisecond)
 				continue

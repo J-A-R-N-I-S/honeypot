@@ -1,8 +1,11 @@
 package telserv
 
 import (
+	"bytes"
 	"io"
+	"log"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -138,6 +141,77 @@ func TestTelnetPipelinedCredentials(t *testing.T) {
 	if ev.EventType != "login_attempt" || ev.Username != "bob" || ev.Password != "hunter2" {
 		t.Fatalf("%+v", ev)
 	}
+}
+
+// A panic value with a newline and a control character must stay on one log line.
+func TestRecoveredPanicLogIsOneLine(t *testing.T) {
+	var buf telLogBuf
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	const panicVal = "boom\nforged\x1b[31m"
+	s := &Server{Addr: "127.0.0.1:0", Banner: func() string { panic(panicVal) }}
+	if err := s.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	go func() { _ = s.Serve() }()
+
+	c, err := net.Dial("tcp", s.ListenAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.ReadAll(c)
+	_ = c.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(buf.String(), "recovered panic") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	line := oneRecoveredPanicLine(t, buf.String())
+	if !strings.Contains(line, `\n`) || !strings.Contains(line, `\x1b`) {
+		t.Fatalf("panic value not quoted on one line: %q", line)
+	}
+}
+
+func oneRecoveredPanicLine(t *testing.T, out string) string {
+	t.Helper()
+	var hit string
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.Contains(line, "recovered panic") {
+			continue
+		}
+		if hit != "" {
+			t.Fatalf("recover log split across lines: %q", out)
+		}
+		hit = line
+	}
+	if hit == "" {
+		t.Fatalf("missing recovered panic log: %q", out)
+	}
+	if strings.Contains(hit, "\x1b") {
+		t.Fatalf("raw control character in recover log: %q", hit)
+	}
+	return hit
+}
+
+type telLogBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *telLogBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *telLogBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 func TestTelnetPanicIsRecovered(t *testing.T) {
