@@ -106,9 +106,10 @@ func (s *Server) handle(c net.Conn) {
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 	src, sport := netaddr.Split(c.RemoteAddr().String())
+	// %q keeps newlines and control characters on one line.
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("telnet: recovered panic in connection from %s: %v", src, r)
+			log.Printf("telnet: recovered panic in connection from %s: %q", src, r)
 		}
 	}()
 

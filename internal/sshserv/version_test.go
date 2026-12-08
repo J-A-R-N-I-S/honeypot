@@ -241,6 +241,53 @@ func TestPanicInConnectionIsRecovered(t *testing.T) {
 	}
 }
 
+// A panic value with a newline and a control character must stay on one log line.
+func TestRecoveredPanicLogIsOneLine(t *testing.T) {
+	var buf safeBuffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	const panicVal = "boom\nforged\x1b[31m"
+	s := startSSHWith(t, &Server{Banner: func() string { panic(panicVal) }})
+	cfg := &ssh.ClientConfig{
+		User:            "root",
+		Auth:            []ssh.AuthMethod{ssh.Password("x")},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         4 * time.Second,
+	}
+	_, _ = ssh.Dial("tcp", s.Addr, cfg)
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(buf.String(), "recovered panic") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	line := oneRecoveredPanicLine(t, buf.String())
+	if !strings.Contains(line, `\n`) || !strings.Contains(line, `\x1b`) {
+		t.Fatalf("panic value not quoted on one line: %q", line)
+	}
+}
+
+func oneRecoveredPanicLine(t *testing.T, out string) string {
+	t.Helper()
+	var hit string
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.Contains(line, "recovered panic") {
+			continue
+		}
+		if hit != "" {
+			t.Fatalf("recover log split across lines: %q", out)
+		}
+		hit = line
+	}
+	if hit == "" {
+		t.Fatalf("missing recovered panic log: %q", out)
+	}
+	if strings.Contains(hit, "\x1b") {
+		t.Fatalf("raw control character in recover log: %q", hit)
+	}
+	return hit
+}
+
 // Usernames are attacker-controlled: they must not be able to forge log
 // lines (log injection).
 func TestUsernameIsEscapedInLog(t *testing.T) {

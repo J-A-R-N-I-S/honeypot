@@ -144,6 +144,99 @@ func TestHTTPPanicIsRecovered(t *testing.T) {
 	}
 }
 
+// A panic value with a newline and a control character must stay on one log
+// line. %v would split the container log and let the rest look like a new record.
+func TestHTTPRecoveredPanicLogIsOneLine(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	const panicVal = "boom\nforged\x1b[31m"
+	s := &Server{Designs: func() []jarnis.Design { panic(panicVal) }}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "203.0.113.9:7"
+	s.handle(httptest.NewRecorder(), req)
+
+	line := recoveredPanicLine(t, buf.String())
+	if !strings.Contains(line, `\n`) || !strings.Contains(line, `\x1b`) {
+		t.Fatalf("panic value not quoted on one line: %q", line)
+	}
+}
+
+// Nothing has been written yet: the client gets a single 500 and Connection: close.
+func TestHTTPPanicBeforeWriteReturns500Close(t *testing.T) {
+	s := &Server{Designs: func() []jarnis.Design { panic("boom") }}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "203.0.113.9:7"
+	w := httptest.NewRecorder()
+	s.handle(w, req)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("code %d", w.Code)
+	}
+	if got := w.Header().Get("Connection"); got != "close" {
+		t.Fatalf("Connection %q", got)
+	}
+}
+
+// The handler already sent a status, then panics. A second WriteHeader is
+// logged by net/http as "superfluous response.WriteHeader".
+func TestHTTPPanicAfterWriteNoSuperfluousWriteHeader(t *testing.T) {
+	var errLog bytes.Buffer
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s := &Server{Designs: func() []jarnis.Design { return nil }}
+		s.handle(&headerThenPanic{ResponseWriter: w}, r)
+	}))
+	srv.Config.ErrorLog = log.New(&errLog, "", 0)
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	resp, err := http.Get(srv.URL + "/")
+	if err == nil {
+		resp.Body.Close()
+	}
+	if strings.Contains(errLog.String(), "superfluous response.WriteHeader") {
+		t.Fatalf("double WriteHeader:\n%s", errLog.String())
+	}
+}
+
+// headerThenPanic forwards the first WriteHeader to the real writer (so the
+// status is committed) and then panics. A later WriteHeader is forwarded too,
+// which is what produces the superfluous-WriteHeader log on the bug.
+type headerThenPanic struct {
+	http.ResponseWriter
+	n int
+}
+
+func (h *headerThenPanic) WriteHeader(code int) {
+	h.n++
+	h.ResponseWriter.WriteHeader(code)
+	if h.n == 1 {
+		panic("after-header\n\x1b[31mforged")
+	}
+}
+
+func recoveredPanicLine(t *testing.T, out string) string {
+	t.Helper()
+	var hit string
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.Contains(line, "recovered panic") {
+			continue
+		}
+		if hit != "" {
+			t.Fatalf("recover log split across lines: %q", out)
+		}
+		hit = line
+	}
+	if hit == "" {
+		t.Fatalf("missing recovered panic log: %q", out)
+	}
+	if strings.Contains(hit, "\x1b") {
+		t.Fatalf("raw control character in recover log: %q", hit)
+	}
+	return hit
+}
+
 func TestHTTPCaptureLogIsEscaped(t *testing.T) {
 	var buf bytes.Buffer
 	prev := log.Writer()

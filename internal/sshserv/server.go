@@ -143,9 +143,10 @@ func (s *Server) handle(nc net.Conn, signer ssh.Signer) {
 	src, sport := netaddr.Split(nc.RemoteAddr().String())
 	// A panic in one connection (e.g. a bug in the SSH library triggered by
 	// a hostile client) must not take down the sensor: log and close.
+	// %q keeps newlines and control characters on one line.
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("ssh: recovered panic in connection from %s: %v", src, r)
+			log.Printf("ssh: recovered panic in connection from %s: %q", src, r)
 		}
 	}()
 

@@ -100,8 +100,29 @@ func (s *Server) Close() error {
 	return nil
 }
 
+// wroteResponse records whether the handler has already committed a status
+// or body. A panic after that must not call WriteHeader again.
+type wroteResponse struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (w *wroteResponse) WriteHeader(code int) {
+	// Set the flag before delegating: the underlying WriteHeader can panic
+	// after the status is already committed.
+	w.wrote = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *wroteResponse) Write(b []byte) (int, error) {
+	w.wrote = true
+	return w.ResponseWriter.Write(b)
+}
+
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	src, sport := netaddr.Split(r.RemoteAddr)
+	bw := &wroteResponse{ResponseWriter: w}
+	w = bw
 	// net/http would recover too, but log it our way and close the
 	// connection instead of printing a stack trace per hostile request.
 	defer func() {
@@ -109,9 +130,18 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			if rec == http.ErrAbortHandler {
 				panic(rec)
 			}
-			log.Printf("http: recovered panic in request from %s: %v", src, rec)
-			w.Header().Set("Connection", "close")
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			// %q keeps a panic value that contains newlines or control
+			// characters on one log line (log injection).
+			log.Printf("http: recovered panic in request from %s: %q", src, rec)
+			if !bw.wrote {
+				w.Header().Set("Connection", "close")
+				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+				return
+			}
+			// Status or body already went out. http.Error would call
+			// WriteHeader again ("superfluous response.WriteHeader") and
+			// append a 500 body to the response already in flight.
+			panic(http.ErrAbortHandler)
 		}
 	}()
 	allowed := r.Method == http.MethodGet || r.Method == http.MethodPost || r.Method == http.MethodHead

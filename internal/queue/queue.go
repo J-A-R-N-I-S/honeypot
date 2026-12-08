@@ -1,32 +1,38 @@
 package queue
 
 import (
+	"log"
 	"sync"
 	"time"
 )
 
+// dropLogInterval bounds how often an exhausted-retry discard is logged.
+// One minute keeps a control-plane outage visible without a line per event.
+const dropLogInterval = time.Minute
+
 // Event is one captured attempt waiting to be sent to JARNIS.
 type Event struct {
-	Service   string
-	Username  string
-	Password  string
+	Service    string
+	Username   string
+	Password   string
 	SourceIP   string
 	SourcePort int
 	UserAgent  string
-	SessionID string
-	EventType string
-	Summary   string
-	Raw       map[string]any
-	Tries     int
-	NextTry   time.Time
+	SessionID  string
+	EventType  string
+	Summary    string
+	Raw        map[string]any
+	Tries      int
+	NextTry    time.Time
 }
 
 // Queue keeps a bounded in-memory backlog if the control plane is down.
 type Queue struct {
-	mu      sync.Mutex
-	items   []Event
-	max     int
-	dropped int
+	mu          sync.Mutex
+	items       []Event
+	max         int
+	dropped     int
+	lastDropLog time.Time
 }
 
 func New(max int) *Queue {
@@ -63,6 +69,7 @@ func (q *Queue) PopReady(now time.Time) (Event, bool) {
 func (q *Queue) Retry(ev Event, backoff time.Duration) {
 	ev.Tries++
 	if ev.Tries > 12 {
+		q.dropExhausted()
 		return
 	}
 	if backoff < time.Second {
@@ -70,6 +77,22 @@ func (q *Queue) Retry(ev Event, backoff time.Duration) {
 	}
 	ev.NextTry = time.Now().Add(backoff)
 	q.Push(ev)
+}
+
+// dropExhausted counts a discard after the retry cap and logs it at most
+// once per dropLogInterval. The event is not requeued.
+func (q *Queue) dropExhausted() {
+	q.mu.Lock()
+	q.dropped++
+	n, dropped := len(q.items), q.dropped
+	logIt := q.lastDropLog.IsZero() || time.Since(q.lastDropLog) >= dropLogInterval
+	if logIt {
+		q.lastDropLog = time.Now()
+	}
+	q.mu.Unlock()
+	if logIt {
+		log.Printf("queue: dropped event after retries queued=%d dropped=%d", n, dropped)
+	}
 }
 
 func (q *Queue) Stats() (n, dropped int) {
