@@ -27,6 +27,26 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: gofmt
+        run: |
+          set -euo pipefail
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then
+            printf '%s\n' "$out" >&2
+            exit 1
+          fi
+      - name: govulncheck
+        run: |
+          set -euo pipefail
+          ver=$(awk '
+            /^toolchain[[:space:]]+go[0-9]/ { sub(/^go/, "", $2); tc = $2 }
+            /^go[[:space:]]+[0-9]/          { gv = $2 }
+            END { v = (tc != "" ? tc : gv); if (v == "") exit 1; print v }
+          ' go.mod)
+          export GOTOOLCHAIN="go${ver}"
+          export PATH="$(go env GOROOT)/bin:$(go env GOPATH)/bin:${PATH}"
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          govulncheck ./...
       - run: go vet ./...
       - run: go test ./...
 

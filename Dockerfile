@@ -1,9 +1,14 @@
 # syntax=docker/dockerfile:1
 # Go version is derived from go.mod (never hardcoded here).
-# CI passes --build-arg GO_VERSION=<ver> read from go.mod; local builds
-# without it use golang:alpine3.24 and GOTOOLCHAIN=auto honors go.mod.
+# CI passes --build-arg GO_VERSION=<ver> read from go.mod.
+# GOLANG_DIGEST is the multi-arch index of golang:$GO_VERSION-alpine3.24.
+# scripts/check-go-version.sh checks that digest against the tag go.mod
+# selects, so the pin cannot pull a different Go. GOTOOLCHAIN=auto also
+# honors go.mod. Local builds may omit GO_VERSION; the digest still
+# selects that index.
 ARG GO_VERSION
-FROM golang:${GO_VERSION:+$GO_VERSION-}alpine3.24 AS build
+ARG GOLANG_DIGEST=sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+FROM golang:${GO_VERSION:+$GO_VERSION-}alpine3.24@${GOLANG_DIGEST} AS build
 WORKDIR /src
 ENV GOTOOLCHAIN=auto
 COPY go.mod go.sum ./
@@ -15,7 +20,7 @@ RUN short=$(printf '%s' "$VERSION" | cut -c1-12) \
     go build -trimpath -ldflags="-s -w -X github.com/j-a-r-n-i-s/honeypot/internal/jarnis.Version=${short}" \
     -o /out/jarnis-honeypot ./cmd/jarnis-honeypot
 
-FROM alpine:3.24
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 # /var/lib/jarnis-honeypot: state volume (SSH host key + config.json cache).
 # root:root 0700 — the sensor runs as root with all capabilities dropped, so
 # it can write here only as the owner. A new named volume inherits this.
