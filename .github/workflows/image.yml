@@ -132,3 +132,141 @@ jobs:
           fi
           git commit -m "chore: hub release ${SHORT} [skip ci]"
           git push
+
+  # PR-only build and start. No registry login, no push, no secrets.
+  # Build args match dockerhub (VERSION, GO_VERSION from go.mod) and also
+  # pass GOLANG_DIGEST from the Dockerfile pin so the image pull uses it.
+  # Healthy does not need jarnis.io: listeners start first, and the
+  # containers run with --network none. A missing HONEYPOT_TOKEN does not
+  # exit and stays healthy for JARNIS_TOKEN_WAIT_MAX (default 24h, README
+  # "Health check"). The counter-check sets that limit to 1ms so the same
+  # healthcheck exits non-zero inside the job; healthy or exit 0 fails it.
+  image-smoke:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read Go version and golang digest
+        id: pins
+        run: |
+          set -euo pipefail
+          ver=$(awk '
+            /^toolchain[[:space:]]+go[0-9]/ { sub(/^go/, "", $2); tc = $2 }
+            /^go[[:space:]]+[0-9]/          { gv = $2 }
+            END { v = (tc != "" ? tc : gv); if (v == "") exit 1; print v }
+          ' go.mod)
+          digest=$(awk '
+            /^[[:space:]]*ARG[[:space:]]+GOLANG_DIGEST=/ {
+              sub(/^[^=]*=/, "")
+              gsub(/[[:space:]]/, "")
+              print
+              found = 1
+              exit
+            }
+            END { if (!found) exit 1 }
+          ' Dockerfile)
+          case "$digest" in
+            sha256:*) ;;
+            *) echo "GOLANG_DIGEST is not a sha256 pin: $digest" >&2; exit 1 ;;
+          esac
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "golang_digest=${digest}" >> "$GITHUB_OUTPUT"
+      - name: Build image without push
+        run: |
+          set -euo pipefail
+          docker build \
+            --platform linux/amd64 \
+            --build-arg "VERSION=${GITHUB_SHA}" \
+            --build-arg "GO_VERSION=${{ steps.pins.outputs.version }}" \
+            --build-arg "GOLANG_DIGEST=${{ steps.pins.outputs.golang_digest }}" \
+            --tag honeypot-smoke:pr \
+            .
+      - name: Start healthy and counter-check missing token
+        run: |
+          set -euo pipefail
+          ok=hp-smoke-ok
+          bad=hp-smoke-bad
+          image=honeypot-smoke:pr
+          # Fixed bound: Dockerfile health interval is 30s; first success is
+          # inside the 60s start period. 150s covers a missed interval.
+          limit=150
+          cleanup() {
+            docker rm -f "$ok" "$bad" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          token="hpt_ci_$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+          if [ "${#token}" -lt 20 ]; then
+            echo "throwaway token shorter than 20 characters" >&2
+            exit 1
+          fi
+          docker run -d --name "$ok" --network none \
+            -e JARNIS_API_FALLBACK_IP=off \
+            -e HONEYPOT_TOKEN="$token" \
+            "$image"
+          unset token
+          # No HONEYPOT_TOKEN. 1ms is the product's own wait ceiling, shortened
+          # so "not healthy" is visible here instead of after 24h.
+          docker run -d --name "$bad" --network none \
+            -e JARNIS_API_FALLBACK_IP=off \
+            -e JARNIS_TOKEN_WAIT_MAX=1ms \
+            "$image"
+
+          start=$SECONDS
+          ok_at=-1
+          while [ $((SECONDS - start)) -lt "$limit" ]; do
+            ok_status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$ok")
+            bad_status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$bad")
+            ok_run=$(docker inspect --format '{{.State.Status}}' "$ok")
+            echo "t=$((SECONDS - start))s ok=${ok_status}/${ok_run} bad=${bad_status}"
+            if [ "$bad_status" = "healthy" ]; then
+              echo "counter-check failed: start without HONEYPOT_TOKEN became healthy" >&2
+              docker logs "$bad" >&2 || true
+              exit 1
+            fi
+            if [ "$ok_run" != "running" ]; then
+              echo "positive start exited before healthy" >&2
+              docker logs "$ok" >&2 || true
+              exit 1
+            fi
+            if [ "$ok_status" = "healthy" ] && [ "$ok_at" -lt 0 ]; then
+              ok_at=$SECONDS
+              set +e
+              ok_msg=$(docker exec "$ok" /jarnis-honeypot healthcheck 2>&1)
+              ok_rc=$?
+              set -e
+              printf '%s\n' "$ok_msg"
+              if [ "$ok_rc" -ne 0 ] || ! printf '%s\n' "$ok_msg" | grep -q 'healthy: serving'; then
+                echo "positive start is healthy in Docker but healthcheck is not serving (exit ${ok_rc})" >&2
+                docker logs "$ok" >&2 || true
+                exit 1
+              fi
+            fi
+            if [ "$ok_at" -ge 0 ] && [ $((SECONDS - ok_at)) -ge 35 ]; then
+              break
+            fi
+            sleep 5
+          done
+          if [ "$ok_at" -lt 0 ]; then
+            echo "positive start did not become healthy within ${limit}s" >&2
+            docker logs "$ok" >&2 || true
+            exit 1
+          fi
+
+          set +e
+          bad_msg=$(docker exec "$bad" /jarnis-honeypot healthcheck 2>&1)
+          bad_rc=$?
+          set -e
+          printf '%s\n' "$bad_msg"
+          if [ "$bad_rc" -eq 0 ]; then
+            echo "counter-check failed: healthcheck exited 0 without HONEYPOT_TOKEN" >&2
+            docker logs "$bad" >&2 || true
+            exit 1
+          fi
+          if ! docker logs "$bad" 2>&1 | grep -q 'waiting for HONEYPOT_TOKEN'; then
+            echo "counter-check failed: log does not say waiting for HONEYPOT_TOKEN" >&2
+            docker logs "$bad" >&2 || true
+            exit 1
+          fi
+          echo "counter-check ok: healthcheck exit ${bad_rc}, status stayed not healthy"
