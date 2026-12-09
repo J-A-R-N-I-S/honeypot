@@ -23,6 +23,10 @@
 #   $STUB_STATE/c/<id>/mounts optional Mounts template output. An empty file
 #                             means the container has no mounts.
 #   $STUB_STATE/c/<id>/paused "true" when State.Paused is set (default false).
+#   $STUB_STATE/c/<id>/ports  PortBindings lines "hostip|hostport|port/proto"
+#                             (default: |2222|22/tcp).
+#   STUB_EXPOSED_PORTS        image Config.ExposedPorts, comma or space
+#                             separated (default 22/tcp). Empty means none.
 # docker create writes its argv (one per line) to $STUB_STATE/c/<new>/create_args.
 set -eu
 S=$STUB_STATE
@@ -142,7 +146,25 @@ case "$cmd" in
             fi
             exit 0
         fi
-        if [ "$ref" = "$STUB_IMAGE" ]; then echo "$STUB_NEW_ID"; exit 0; fi
+        if [ "$ref" = "$STUB_IMAGE" ] || [ "$ref" = "$STUB_NEW_ID" ]; then
+            case "$fmt" in
+                *ExposedPorts*)
+                    # ${var-default} so an explicit empty value means no EXPOSE.
+                    _exp=${STUB_EXPOSED_PORTS-22/tcp}
+                    if [ -n "$_exp" ]; then
+                        _oldifs=$IFS
+                        IFS=' ,'
+                        for _p in $_exp; do
+                            [ -n "$_p" ] && printf '%s\n' "$_p"
+                        done
+                        IFS=$_oldifs
+                    fi
+                    exit 0
+                    ;;
+            esac
+            echo "$STUB_NEW_ID"
+            exit 0
+        fi
         id=$(find_id "$ref") || { echo "no such container $ref" >&2; exit 1; }
         d="$S/c/$id"
         case "$fmt" in
@@ -160,7 +182,9 @@ case "$cmd" in
             '{{.State.Running}} {{.RestartCount}}') echo "$(cat "$d/running") 0" ;;
             *com.jarnis.honeypot*) sed -n 's/^com\.jarnis\.honeypot=//p' "$d/labels" ;;
             '{{.Config.Image}}') echo "other/image:latest" ;;
-            *PortBindings*) echo "|2222|22/tcp" ;;
+            *PortBindings*)
+                if [ -f "$d/ports" ]; then cat "$d/ports"; else echo "|2222|22/tcp"; fi
+                ;;
             *Config.Env*) printf 'HONEYPOT_TOKEN=hpt_stub\nPATH=/bin\n' ;;
             *Mounts*)
                 if [ -f "$d/mounts" ]; then cat "$d/mounts"; else echo "volume|jarnis-honeypot-state|/var/lib/jarnis-honeypot|true"; fi

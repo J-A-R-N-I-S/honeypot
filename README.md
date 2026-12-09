@@ -219,7 +219,8 @@ Do **not** mount `docker.sock` into the honeypot. Do **not** run Watchtower in o
 
 `jarnis-honeypot-update` pulls Hub `latest`, then recreates only JARNIS honeypot containers whose digest changed (label `com.jarnis.honeypot=1` or image `jarnis/honeypot`). Several containers on one host (for example 9022/9023/9080 and 9122/9123/9180) are updated independently. Unrelated containers are never touched. Hub only — never GHCR.
 
-- **Carried over** from the old container: env (token), published ports (tcp/udp, host IP incl. IPv6), volumes and bind mounts (ro/rw), network mode, labels (except `com.docker.compose.*`), log driver/options, explicitly set hostname/domainname (not with `--network host`/`container:`), `--dns`/`--dns-search`/`--dns-option`, `--add-host`.
+- **Carried over** from the old container: env (token), published ports (tcp/udp, host IP incl. IPv6; container ports the new image does not expose are handled under Image ports), volumes and bind mounts (ro/rw), network mode, labels (except `com.docker.compose.*`), log driver/options, explicitly set hostname/domainname (not with `--network host`/`container:`), `--dns`/`--dns-search`/`--dns-option`, `--add-host`.
+- **Image ports**: before the old container is stopped, each published container port is compared with the new image's `Config.ExposedPorts`. A port the image already exposes is kept, host port included. If every stale binding names the same container port and exactly one exposed port of the same protocol is unused, those bindings are rewritten onto that port and the host port stays. Any other mismatch (for example 9022/9023/9080 against 22/23/8080) aborts that container's update, leaves it running, and logs both port lists.
 - **Always reset to the hardened defaults**: `--restart unless-stopped`, `--memory 64m`, `--cpus 0.25`, `--pids-limit 64`, `--read-only`, `--cap-drop ALL`, `no-new-privileges`, `--tmpfs /tmp:size=8m,mode=1777`.
 - **Not carried over**: additional networks, network aliases/static IPs, user, entrypoint/command, workdir, sysctls, ulimits, devices, other tmpfs mounts. Containers whose mount paths or options contain whitespace (or `,`/`:` in paths) are skipped and left running unchanged.
 - A container without a mount on `/var/lib/jarnis-honeypot` gets a state volume (see [Multiple instances](#multiple-instances-on-one-host) for the name); a key found in an old writable container layer is copied over.
@@ -241,7 +242,7 @@ for f in jarnis-honeypot-update.sh jarnis-honeypot-update.service jarnis-honeypo
   curl -fsSL "https://jarnis.io/guides/$f" -o "$f"
 done
 cat > SHA256SUMS <<'EOF'
-4a6951382267586225129d65cff6b0f57d0c780d35fe68a36bca9e4b1af16808  jarnis-honeypot-update.sh
+53d3306a7381b36287cc591794c976bfc07282e37d368c912a6297efe135ee6f  jarnis-honeypot-update.sh
 d3d16961a46f16b432bd5f58e29a3f1bc50225e0a2ebb166a7c0bde73da56baa  jarnis-honeypot-update.service
 04453fcb41355927022705b881f0ad145750f10cd3d8b4fb28103d8166e4e03c  jarnis-honeypot-update.timer
 EOF

@@ -522,3 +522,170 @@ func TestRollbackComparesFullContainerIDs(t *testing.T) {
 		t.Fatalf("original container: name=%s running=%s\n%s", h.field(fullID, "name"), h.field(fullID, "running"), out)
 	}
 }
+
+func (h *stubHost) soleCreateArgs() string {
+	h.t.Helper()
+	ids := h.containerIDs()
+	if len(ids) != 1 {
+		h.t.Fatalf("want 1 container, got %v", ids)
+	}
+	b, err := os.ReadFile(filepath.Join(h.state, "c", ids[0], "create_args"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return string(b)
+}
+
+func assertNoDockerMutation(t *testing.T, calls string) {
+	t.Helper()
+	for _, line := range strings.Split(calls, "\n") {
+		for _, cmd := range []string{"stop ", "create ", "rename ", "rm ", "start "} {
+			if strings.HasPrefix(line, cmd) {
+				t.Fatalf("docker %s while the container should have been left untouched:\n%s", cmd, calls)
+			}
+		}
+	}
+}
+
+// Issue #45: an old binding 9022->9022 and a new image that only exposes
+// 22/tcp must not be recreated as 9022->9022 (nothing in the image listens
+// there). The pairing is unique, so the host port stays and the container
+// port becomes the exposed port.
+func TestHighContainerPortIsRewrittenToExposedPort(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+	h.setFile("old1", "ports", "|9022|9022/tcp\n")
+
+	code, out := h.run("STUB_EXPOSED_PORTS=22/tcp")
+	if code != 0 || !strings.Contains(out, "recreated jarnis-honeypot") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	args := h.soleCreateArgs()
+	if !strings.Contains(args, "-p\n9022:22/tcp\n") || strings.Contains(args, "9022/tcp") {
+		t.Fatalf("dead mapping: host 9022 must reach exposed 22/tcp, not container port 9022\ncreate args:\n%s\nupdater:\n%s", args, out)
+	}
+	if strings.Contains(out, "keeping the container") {
+		t.Fatalf("unique mapping must rewrite, not abort\n%s", out)
+	}
+	if !strings.Contains(out, "9022/tcp -> 22/tcp") || !strings.Contains(out, "host=9022") {
+		t.Fatalf("rewrite log missing\n%s", out)
+	}
+	id := h.containerIDs()[0]
+	if id == "old1" || h.field(id, "image") != "sha256:new" || h.field(id, "running") != "true" || h.field(id, "name") != "jarnis-honeypot" {
+		t.Fatalf("new container id=%s image=%s running=%s name=%s", id, h.field(id, "image"), h.field(id, "running"), h.field(id, "name"))
+	}
+}
+
+// Issue #45: identical container ports are copied as they are today.
+func TestMatchingExposedPortsRecreateUnchanged(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+	h.setFile("old1", "ports", "|9022|22/tcp\n|9023|23/tcp\n|9080|8080/tcp\n")
+
+	code, out := h.run("STUB_EXPOSED_PORTS=22/tcp,23/tcp,8080/tcp")
+	if code != 0 || !strings.Contains(out, "recreated jarnis-honeypot") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	if strings.Contains(out, "rewritten port binding") || strings.Contains(out, "keeping the container") {
+		t.Fatalf("matching ports must recreate without a rewrite or abort\n%s", out)
+	}
+	args := h.soleCreateArgs()
+	for _, spec := range []string{"-p\n9022:22/tcp\n", "-p\n9023:23/tcp\n", "-p\n9080:8080/tcp\n"} {
+		if !strings.Contains(args, spec) {
+			t.Fatalf("missing %q in create args:\n%s", spec, args)
+		}
+	}
+	if strings.Contains(args, "|") {
+		t.Fatalf("raw binding leaked into docker create:\n%s", args)
+	}
+}
+
+// Issue #45: 9022/9023/9080 versus 22/23/8080 has no unique pairing.
+// The old container stays; nothing is stopped or created.
+func TestAmbiguousExposedPortsKeepOldContainer(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+	h.setFile("old1", "ports", "|9022|9022/tcp\n|9023|9023/tcp\n|9080|9080/tcp\n")
+
+	code, out := h.run("STUB_EXPOSED_PORTS=22/tcp,23/tcp,8080/tcp")
+	if code == 0 || !strings.Contains(out, "no unique mapping") || !strings.Contains(out, "keeping the container") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	if !strings.Contains(out, "9022/tcp") || !strings.Contains(out, "22/tcp") {
+		t.Fatalf("log must name both port lists\n%s", out)
+	}
+	if h.field("old1", "name") != "jarnis-honeypot" || h.field("old1", "running") != "true" || h.field("old1", "image") != "sha256:old" {
+		t.Fatalf("old sensor was touched: name=%s running=%s image=%s", h.field("old1", "name"), h.field("old1", "running"), h.field("old1", "image"))
+	}
+	assertNoDockerMutation(t, h.calls())
+}
+
+// Issue #45: a host address on the rewritten binding stays in front of the
+// unchanged host port.
+func TestPortRewriteKeepsHostAddress(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+	h.setFile("old1", "ports", "127.0.0.1|9022|9022/tcp\n")
+
+	code, out := h.run("STUB_EXPOSED_PORTS=22/tcp")
+	if code != 0 || !strings.Contains(out, "9022/tcp -> 22/tcp") || !strings.Contains(out, "host=127.0.0.1:9022") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	args := h.soleCreateArgs()
+	if !strings.Contains(args, "-p\n127.0.0.1:9022:22/tcp\n") || strings.Contains(args, "9022/tcp") {
+		t.Fatalf("create args:\n%s", args)
+	}
+}
+
+// Issue #45: one binding already names an exposed port; the other stale
+// port is the only one left, so it is rewritten and its neighbor stays.
+func TestOneStalePortRewrittenBesideMatchingBinding(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+	h.setFile("old1", "ports", "|9022|22/tcp\n|9023|9023/tcp\n")
+
+	code, out := h.run("STUB_EXPOSED_PORTS=22/tcp,23/tcp")
+	if code != 0 || !strings.Contains(out, "9023/tcp -> 23/tcp") || !strings.Contains(out, "host=9023") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	if strings.Contains(out, "9022/tcp ->") {
+		t.Fatalf("matching binding was rewritten\n%s", out)
+	}
+	args := h.soleCreateArgs()
+	if !strings.Contains(args, "-p\n9022:22/tcp\n") || !strings.Contains(args, "-p\n9023:23/tcp\n") || strings.Contains(args, "9023/tcp") {
+		t.Fatalf("create args:\n%s", args)
+	}
+}
+
+// Issue #45: tcp must not be rewritten onto the only exposed udp port.
+func TestExposedPortProtocolMismatchKeepsContainer(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+	h.setFile("old1", "ports", "|9022|9022/tcp\n")
+
+	code, out := h.run("STUB_EXPOSED_PORTS=22/udp")
+	if code == 0 || !strings.Contains(out, "no unique mapping") || !strings.Contains(out, "keeping the container") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	if h.field("old1", "name") != "jarnis-honeypot" || h.field("old1", "running") != "true" {
+		t.Fatalf("old sensor: name=%s running=%s", h.field("old1", "name"), h.field("old1", "running"))
+	}
+	assertNoDockerMutation(t, h.calls())
+}
+
+// Issue #45: several host ports published to the same stale container port
+// all move to the single unused exposed port. The host ports stay.
+func TestDuplicateHostPortsFollowTheSingleExposedPort(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+	h.setFile("old1", "ports", "127.0.0.1|9022|9022/tcp\n|9122|9022/tcp\n")
+
+	code, out := h.run("STUB_EXPOSED_PORTS=22/tcp")
+	if code != 0 {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	args := h.soleCreateArgs()
+	if !strings.Contains(args, "-p\n127.0.0.1:9022:22/tcp\n") || !strings.Contains(args, "-p\n9122:22/tcp\n") || strings.Contains(args, "9022/tcp") {
+		t.Fatalf("create args:\n%s\nupdater:\n%s", args, out)
+	}
+}
