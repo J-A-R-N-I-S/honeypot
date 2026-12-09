@@ -11,6 +11,15 @@
 # Carried over from the old container (docker inspect):
 #   env (incl. HONEYPOT_TOKEN), published ports (tcp/udp, host IP incl. IPv6),
 #   volumes and bind mounts (ro/rw), network mode, labels, log driver/options
+# Published container ports are compared with the new image's
+# Config.ExposedPorts before the old container is stopped. A binding whose
+# container port is already exposed is kept. When every stale binding names
+# the same container port and exactly one exposed port of the same protocol
+# is still unused, those bindings are rewritten onto that port; the host
+# address and host port stay. Any other mismatch (two or more stale container
+# ports, or more than one unused exposed port) has no unique pairing — for
+# example 9022/9023/9080 against 22/23/8080 — so that container is left as it
+# is and the two port lists are logged.
 #   (if the old container had no log-opt, defaults match docker-compose.yml:
 #   json-file max-size=10m max-file=3),
 #   hostname/domainname (if set explicitly), --dns/--dns-search/--dns-option,
@@ -481,19 +490,117 @@ container_envfile() {
     return 0
 }
 
-# One "-p" per binding. Keeps the protocol (22/tcp, 53/udp) and the host IP;
-# IPv6 host addresses are bracketed ([::]:22:22/tcp).
-published_ports() {
-    raw=$(docker inspect --format '{{range $p, $c := .HostConfig.PortBindings}}{{range $c}}{{.HostIp}}|{{.HostPort}}|{{$p}}{{println}}{{end}}{{end}}' "$1") || return 1
-    printf '%s\n' "$raw" | awk -F'|' '
+# hostip|hostport|port/proto for each published binding. IPv6 host addresses
+# are unbracketed here; align_port_bindings brackets them.
+raw_port_bindings() {
+    docker inspect --format '{{range $p, $c := .HostConfig.PortBindings}}{{range $c}}{{.HostIp}}|{{.HostPort}}|{{$p}}{{println}}{{end}}{{end}}' "$1"
+}
+
+# One port/proto per line (22/tcp) from the image that is about to be run.
+# Inspect $IMAGE, not the old container: the container still records the
+# previous image's ExposedPorts.
+image_exposed_ports() {
+    docker inspect --format '{{range $p, $v := .Config.ExposedPorts}}{{$p}}{{println}}{{end}}' "$1"
+}
+
+# Print one "-p" per binding on stdout. Rewrite onto Config.ExposedPorts when
+# the pairing is unique (see the header comment). Exit 0 and, on a rewrite,
+# append one "old -> new host=..." line per rewritten binding to $3. Exit 3
+# when the pairing is not unique; $3 then holds "published=... exposed=...".
+# $1 = raw binding lines, $2 = exposed port lines, $3 = note file.
+align_port_bindings() {
+    rawf="$WORKDIR/port-bindings"
+    expf="$WORKDIR/exposed-ports"
+    printf '%s\n' "$1" > "$rawf"
+    printf '%s\n' "$2" > "$expf"
+    : > "$3"
+    # awk failure must keep its status (3 = not unique). A failing command
+    # that is not last in an AND list does not trip set -e.
+    awk -F'|' -v note="$3" '
+        NR == FNR {
+            if ($0 != "") exposed[$0] = 1
+            next
+        }
         NF != 3 || $3 == "" { next }
+        # One action. Bare statements would be patterns, and mawk prints the
+        # line when an assignment pattern is true.
         {
-            ip = $1
-            if (ip ~ /:/) ip = "[" ip "]"
-            if (ip != "") printf "-p %s:%s:%s\n", ip, $2, $3
-            else if ($2 != "") printf "-p %s:%s\n", $2, $3
-            else printf "-p %s\n", $3
-        }'
+            n++
+            ip[n] = $1
+            hp[n] = $2
+            cp[n] = $3
+        }
+        END { exit align() }
+        function okport(p) { return p ~ /^[0-9]+\/(tcp|udp)$/ }
+        function proto(p) { return substr(p, index(p, "/") + 1) }
+        function hostof(i,    hip, host) {
+            hip = ip[i]
+            host = hp[i]
+            if (hip ~ /:/) hip = "[" hip "]"
+            if (hip != "" && host != "") return hip ":" host
+            if (hip != "") return hip
+            if (host != "") return host
+            return "(ephemeral)"
+        }
+        function emit(i,    hip) {
+            hip = ip[i]
+            if (hip ~ /:/) hip = "[" hip "]"
+            if (hip != "") printf "-p %s:%s:%s\n", hip, hp[i], cp[i]
+            else if (hp[i] != "") printf "-p %s:%s\n", hp[i], cp[i]
+            else printf "-p %s\n", cp[i]
+        }
+        function sortjoin(arr,    i, j, m, keys, tmp, s, sep) {
+            m = 0
+            for (i in arr) { m++; keys[m] = i }
+            for (i = 1; i <= m; i++) {
+                for (j = i + 1; j <= m; j++) {
+                    if (keys[j] < keys[i]) {
+                        tmp = keys[i]; keys[i] = keys[j]; keys[j] = tmp
+                    }
+                }
+            }
+            s = ""
+            sep = ""
+            for (i = 1; i <= m; i++) { s = s sep keys[i]; sep = "," }
+            return s
+        }
+        function summarize(    pubs, sep, i) {
+            pubs = ""
+            sep = ""
+            for (i = 1; i <= n; i++) { pubs = pubs sep cp[i]; sep = "," }
+            printf "published=%s exposed=%s\n", pubs, sortjoin(exposed) > note
+            close(note)
+        }
+        function align(    i, p, u, s, uport, staleport, oldp) {
+            for (p in exposed) unused[p] = 1
+            for (i = 1; i <= n; i++) {
+                if (cp[i] in exposed) delete unused[cp[i]]
+                else stale[cp[i]] = 1
+            }
+            u = 0
+            for (p in unused) { u++; uport = p }
+            s = 0
+            for (p in stale) { s++; staleport = p }
+            if (s == 0) {
+                for (i = 1; i <= n; i++) emit(i)
+                return 0
+            }
+            if (s != 1 || u != 1 || !okport(staleport) || !okport(uport) || proto(staleport) != proto(uport)) {
+                summarize()
+                return 3
+            }
+            for (i = 1; i <= n; i++) {
+                if (cp[i] != staleport) continue
+                oldp = cp[i]
+                cp[i] = uport
+                printf "%s -> %s host=%s\n", oldp, uport, hostof(i) > note
+            }
+            close(note)
+            for (i = 1; i <= n; i++) emit(i)
+            return 0
+        }
+    ' "$expf" "$rawf" && return 0
+    return $?
 }
 
 # One "-v SRC:DST[:ro]" per mount (named volumes, anonymous volumes by their
@@ -602,13 +709,41 @@ recreate() {
     RB_VOL_CREATED=0
     was_paused=0
 
-    if ! ports=$(published_ports "$cid"); then
+    if ! raw_ports=$(raw_port_bindings "$cid"); then
         log "skip $cname — docker inspect (ports) failed"
         return 1
     fi
-    if [ -z "$(printf '%s' "$ports" | tr -d '[:space:]')" ]; then
+    if ! printf '%s\n' "$raw_ports" | awk -F'|' 'NF == 3 && $3 != "" { found = 1 } END { exit (found ? 0 : 1) }'; then
         log "skip $cname — no published ports"
         return 2
+    fi
+    # Before stop/rename: a mismatch must not replace the sensor with a
+    # binding the new process does not listen on.
+    if ! exposed=$(image_exposed_ports "$IMAGE"); then
+        log "abort $cname — docker inspect (image ExposedPorts) failed; keeping the container"
+        return 1
+    fi
+    note="$WORKDIR/port-align.txt"
+    rc=0
+    ports=$(align_port_bindings "$raw_ports" "$exposed" "$note") || rc=$?
+    case "$rc" in
+        0) ;;
+        3)
+            detail=$(cat "$note" 2>/dev/null || true)
+            log "ERROR: $cname — published container ports do not match ExposedPorts of $IMAGE ($detail); no unique mapping, keeping the container"
+            return 1
+            ;;
+        *)
+            log "abort $cname — could not compare published ports with ExposedPorts of $IMAGE; keeping the container"
+            return 1
+            ;;
+    esac
+    if [ -s "$note" ]; then
+        log "$cname: rewritten port binding to match ExposedPorts of $IMAGE: $(cat "$note")"
+    fi
+    if [ -z "$(printf '%s' "$ports" | tr -d '[:space:]')" ]; then
+        log "abort $cname — port alignment produced no bindings; keeping the container"
+        return 1
     fi
     envf="$WORKDIR/env"
     rm -f "$envf"
