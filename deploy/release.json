@@ -1,12 +1,12 @@
 {
-  "version": "41f911ae756d",
+  "version": "cdc85427ef2e",
   "tags": [
-    "41f911ae756d",
+    "cdc85427ef2e",
     "v1.0-hostinger",
     "v1.0"
   ],
   "source": "dockerhub",
   "image": "jarnis/honeypot:latest",
-  "commit": "41f911ae756d3312c75b9afe9917a703a1e7faf3",
-  "updated_at": "2026-12-08T23:35:10Z"
+  "commit": "cdc85427ef2e0d3f9cedaacf7bd4a12f966aa8f8",
+  "updated_at": "2026-12-09T10:45:34Z"
 }
