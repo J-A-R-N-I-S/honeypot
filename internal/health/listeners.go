@@ -27,6 +27,19 @@ func NewTracker(names ...string) *Tracker {
 	return &Tracker{expect: append([]string(nil), names...), ls: map[string]*Listener{}}
 }
 
+// Expect adds a listener that must stay accepting from now on (optional
+// decoys are added only after they opened their port).
+func (t *Tracker) Expect(name string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, n := range t.expect {
+		if n == name {
+			return
+		}
+	}
+	t.expect = append(t.expect, name)
+}
+
 // Wrap returns a func usable as Server.WrapListener for the named listener.
 func (t *Tracker) Wrap(name string) func(net.Listener) net.Listener {
 	return func(inner net.Listener) net.Listener {

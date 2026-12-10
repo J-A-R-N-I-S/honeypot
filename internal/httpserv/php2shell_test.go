@@ -50,7 +50,7 @@ func TestPHP2ShellMultipartIsTagged(t *testing.T) {
 	if got.Username != "" || got.Password != "" {
 		t.Fatalf("must not invent credentials: %+v", got)
 	}
-	if len(got.Raw) != 3 {
+	if _, ok := got.Raw["body"]; ok {
 		t.Fatalf("body must not be stored: %+v", got.Raw)
 	}
 	if strings.Contains(rr.Body.String(), php2shellField) {
@@ -75,7 +75,7 @@ func TestPHP2ShellDoesNotKeepFieldValue(t *testing.T) {
 	if got.Username != "" || got.Password != "" {
 		t.Fatalf("field value stored as credentials: %+v", got)
 	}
-	if len(got.Raw) != 3 {
+	if _, ok := got.Raw["body"]; ok {
 		t.Fatalf("raw %+v", got.Raw)
 	}
 }

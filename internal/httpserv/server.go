@@ -2,6 +2,8 @@ package httpserv
 
 import (
 	"crypto/sha1"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"html"
 	"io"
@@ -18,6 +20,8 @@ import (
 	"github.com/j-a-r-n-i-s/honeypot/internal/queue"
 )
 
+// Server is the HTTP decoy. With TLS set it serves HTTPS on the same handler
+// (self-signed decoy certificate, see internal/tlscert).
 type Server struct {
 	Addr string
 	// WrapListener (optional) wraps the bound listener, e.g. health.Tracker.Wrap.
@@ -25,6 +29,7 @@ type Server struct {
 	Designs      func() []jarnis.Design
 	Mode         func() string
 	Report       func(queue.Event)
+	TLS          *tls.Config
 	rr           atomic.Uint64
 	mu           sync.Mutex
 	server       *http.Server
@@ -40,6 +45,9 @@ func (s *Server) Listen() error {
 	if s.WrapListener != nil {
 		ln = s.WrapListener(ln)
 	}
+	if s.TLS != nil {
+		ln = tls.NewListener(ln, s.TLS)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handle)
 	s.mu.Lock()
@@ -54,7 +62,11 @@ func (s *Server) Listen() error {
 		MaxHeaderBytes:    16 << 10,
 	}
 	s.mu.Unlock()
-	log.Printf("http listen %s (no real sessions)", ln.Addr())
+	if s.TLS != nil {
+		log.Printf("https listen %s (self-signed, no real sessions)", ln.Addr())
+	} else {
+		log.Printf("http listen %s (no real sessions)", ln.Addr())
+	}
 	return nil
 }
 
@@ -149,12 +161,16 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	var posted []byte
 	if allowed && r.Method == http.MethodPost {
 		posted = readLimitedPost(r)
-	} else if r.Method == http.MethodPut {
+	} else if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		// PUT, PATCH, DELETE, PROPFIND ...: keep the body for the log.
 		posted = readLimitedBody(r)
 	}
 	user, pass := "", ""
 	if allowed {
 		user, pass = extractCreds(r)
+		if user == "" && pass == "" {
+			user, pass = jsonCreds(r, posted)
+		}
 	}
 	attack := php2shellAttempt(r, posted)
 	nodeKind := ""
@@ -163,7 +179,11 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.Report != nil {
-		raw := map[string]any{"path": r.URL.Path, "method": r.Method}
+		raw := requestDetails(r, posted)
+		if attack || nodeKind != "" {
+			// Tagged upload/RSC probes keep their existing contract: no body copy.
+			delete(raw, "body")
+		}
 		loginSummary := "HTTP login_attempt user=" + user
 		connSummary := "HTTP connection " + r.Method + " " + r.URL.Path
 		if attack {
@@ -242,6 +262,105 @@ func extractCreds(r *http.Request) (user, pass string) {
 		}
 	}
 	return clip(user, 200), clip(pass, 200)
+}
+
+// jsonCreds reads a login from a JSON body (API-style sign-in forms).
+func jsonCreds(r *http.Request, body []byte) (user, pass string) {
+	if len(body) == 0 || !strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "json") {
+		return "", ""
+	}
+	var m map[string]any
+	if json.Unmarshal(body, &m) != nil {
+		return "", ""
+	}
+	pick := func(keys ...string) string {
+		for _, k := range keys {
+			for mk, v := range m {
+				if strings.EqualFold(mk, k) {
+					if s, ok := v.(string); ok && s != "" {
+						return s
+					}
+				}
+			}
+		}
+		return ""
+	}
+	user = pick("username", "user", "email", "login", "userid", "account", "loginfmt", "upn")
+	pass = pick("password", "pass", "passwd", "pwd")
+	return clip(user, 200), clip(pass, 200)
+}
+
+// Header names kept in the event (values clipped). Cookies and auth headers
+// are left out on purpose: they add little and may carry third-party secrets.
+var keepHeaders = []string{
+	"Host", "Content-Type", "Content-Length", "Accept", "Accept-Language", "Accept-Encoding",
+	"Referer", "Origin", "X-Forwarded-For", "X-Real-Ip", "X-Requested-With", "X-Api-Version",
+	"Next-Action", "Rsc", "Upgrade", "Connection", "Transfer-Encoding", "Range", "Soapaction",
+}
+
+// requestDetails is the raw part of an HTTP event: what was asked for, how,
+// and a clipped copy of the body, so the JARNIS log can match exploits (CVEs).
+func requestDetails(r *http.Request, body []byte) map[string]any {
+	raw := map[string]any{"path": clip(r.URL.Path, 1024), "method": clip(r.Method, 16)}
+	if q := r.URL.RawQuery; q != "" {
+		raw["query"] = clip(q, 1024)
+	}
+	if h := r.Host; h != "" {
+		raw["host"] = clip(h, 200)
+	}
+	hdr := map[string]string{}
+	for _, k := range keepHeaders {
+		if v := r.Header.Get(k); v != "" {
+			hdr[k] = clip(v, 512)
+		}
+	}
+	// Any header value that looks like an injection payload is kept too
+	// (Log4Shell, Shellshock and OGNL often hide in arbitrary headers).
+	n := 0
+	for k, vs := range r.Header {
+		if n >= 8 || len(vs) == 0 {
+			break
+		}
+		v := vs[0]
+		if strings.Contains(v, "${") || strings.Contains(v, "() {") || strings.Contains(v, "%{") {
+			hdr[clip(k, 64)] = clip(v, 512)
+			n++
+		}
+	}
+	if len(hdr) > 0 {
+		raw["headers"] = hdr
+	}
+	// Multipart uploads (files, PHP2Shell) are not copied.
+	if len(body) > 0 && !strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/") {
+		raw["body"] = printable(body, 2048)
+	}
+	if r.TLS != nil {
+		raw["tls"] = true
+		if sni := r.TLS.ServerName; sni != "" {
+			raw["sni"] = clip(sni, 200)
+		}
+	}
+	return raw
+}
+
+// printable keeps the first n bytes of b as text: valid UTF-8 stays,
+// control bytes other than tab/newline become '.'.
+func printable(b []byte, n int) string {
+	if len(b) > n {
+		b = b[:n]
+	}
+	out := make([]rune, 0, len(b))
+	for _, r := range strings.ToValidUTF8(string(b), ".") {
+		switch {
+		case r == '\n', r == '\t':
+			out = append(out, r)
+		case r < 32, r == 0x7f:
+			out = append(out, '.')
+		default:
+			out = append(out, r)
+		}
+	}
+	return string(out)
 }
 
 func first(v map[string][]string, keys ...string) string {

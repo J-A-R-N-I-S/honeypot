@@ -32,7 +32,9 @@ RUN chmod 755 /jarnis-honeypot \
     && ln -sf /jarnis-honeypot /usr/local/bin/jarnis-honeypot \
     && printf '%s\n' '#!/bin/sh' 'exec /jarnis-honeypot "$@"' > /start.sh \
     && chmod 755 /start.sh
-EXPOSE 22 23 8080
+# 22 ssh, 23 telnet, 8080 http, 8443 https (self-signed), 25/587/465 smtp,
+# 143/993 imap, 110/995 pop3. Publish only what the host should offer.
+EXPOSE 22 23 8080 8443 25 587 465 143 993 110 995
 # P31: health = heartbeat file on the /tmp tmpfs, refreshed every 15s only while
 # the ssh/telnet/http listeners are all accepting (H1). Deliberately not a port
 # probe (would be logged/reported as attacker traffic). Waiting for

@@ -91,6 +91,12 @@ Needs bind rights for :22 / :23 (root or `cap_net_bind_service`).
 | `SSH_CONTAINER_PORT` | no | `22` |
 | `TELNET_CONTAINER_PORT` | no | `23` |
 | `HTTP_CONTAINER_PORT` | no | `8080` |
+| `HTTPS_CONTAINER_PORT` | no | `8443` (self-signed certificate in the state volume, `tls.pem`) |
+| `SMTP_CONTAINER_PORT` / `SUBMISSION_CONTAINER_PORT` / `SMTPS_CONTAINER_PORT` | no | `25` / `587` / `465` |
+| `IMAP_CONTAINER_PORT` / `IMAPS_CONTAINER_PORT` | no | `143` / `993` |
+| `POP3_CONTAINER_PORT` / `POP3S_CONTAINER_PORT` | no | `110` / `995` |
+| `MAIL_SERVICES` | no | on (`off` skips all mail ports) |
+| `MAIL_HOSTNAME` | no | `mail` (SMTP greeting and certificate name) |
 | `SSH_SERVER_VERSION` | no | per-install pick, see [SSH identification string](#ssh-identification-string) |
 | `CONFIG_CACHE_PATH` | no | `/var/lib/jarnis-honeypot/config.json` (`off` disables the cache) |
 | `JARNIS_API_FALLBACK_IP` | no | `<server-ip>` (`off` disables), see [Startup and offline behaviour](#startup-and-offline-behaviour) |
@@ -122,6 +128,17 @@ Which string is sent, first match wins:
 The value must be `SSH-2.0-<software>[ <comment>]`, printable ASCII, at most 253 characters, no `-` in `<software>`; anything else is logged and ignored. The chosen string is logged at startup (`ssh listen … ident "…"`). Note: this changes the banner only; the key-exchange algorithm list is still that of Go's SSH library.
 
 ## Ports and firewall
+
+### Optional decoys: HTTPS and mail
+
+The container also listens for HTTPS (8443) and mail: SMTP (25, 587, 465), IMAP (143, 993) and POP3 (110, 995). They are capture-only like the rest: every login is recorded and rejected, nothing is relayed, stored or delivered. Publish the ones the host should offer, for example:
+
+```bash
+  -p 443:8443 -p 25:25 -p 587:587 -p 465:465 -p 143:143 -p 993:993 -p 110:110 -p 995:995
+```
+
+Mail logins use e-mail addresses, so these ports feed JARNIS domain alerts. HTTPS catches exploit scans that never use plain HTTP (VPN gateways, firewalls, mail servers). Existing installs keep their ports on auto-update; the new ports take effect when the container is created with them.
+
 
 - `-p 22:22 -p 23:23 -p 8080:8080` binds on `0.0.0.0` (and `[::]`). That is intended: scanners on the internet must reach the decoy. Do not bind to `127.0.0.1`.
 - Move the host sshd off 22 **before** starting the container (keep the old port until a login on the new one works). On Ubuntu 24.04+ that means the `ssh.socket` drop-in, see the [install guide](https://jarnis.io/guides/self-hosted-honeypot.html).
