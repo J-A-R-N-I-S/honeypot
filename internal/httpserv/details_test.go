@@ -61,3 +61,22 @@ func TestPrintableBody(t *testing.T) {
 		t.Fatalf("clip %q", got)
 	}
 }
+
+func TestPortalFieldNamesCaptured(t *testing.T) {
+	cases := map[string][2]string{
+		"log=admin%40example.com&pwd=x1":           {"admin@example.com", "x1"},
+		"j_username=svc&j_password=x2":             {"svc", "x2"},
+		"username=vpn%40example.com&credential=x3": {"vpn@example.com", "x3"},
+	}
+	for body, want := range cases {
+		var got queue.Event
+		s := &Server{Report: func(ev queue.Event) { got = ev }}
+		req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.RemoteAddr = "203.0.113.72:4002"
+		s.handle(httptest.NewRecorder(), req)
+		if got.Username != want[0] || got.Password != want[1] {
+			t.Fatalf("%s: %+v", body, got)
+		}
+	}
+}

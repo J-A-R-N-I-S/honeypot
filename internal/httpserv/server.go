@@ -251,8 +251,10 @@ func extractCreds(r *http.Request) (user, pass string) {
 	if form == nil {
 		form = r.URL.Query()
 	}
-	user = first(form, "username", "user", "email", "login", "userid", "account")
-	pass = first(form, "password", "pass", "passwd", "pwd")
+	// Field names of common portals too: WordPress (log/pwd), Java/Tomcat
+	// (j_username/j_password), Fortinet (credential), Microsoft (loginfmt).
+	user = first(form, "username", "user", "email", "login", "userid", "account", "log", "j_username", "loginfmt", "upn", "uname", "mail")
+	pass = first(form, "password", "pass", "passwd", "pwd", "j_password", "credential", "passwort", "secretkey")
 	if u, p, ok := r.BasicAuth(); ok {
 		if user == "" {
 			user = u
