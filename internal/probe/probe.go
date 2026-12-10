@@ -19,6 +19,10 @@ const (
 	AttackInterval = 10 * time.Second
 	// AttackMapMax bounds the attack limiter's memory across many source IPs.
 	AttackMapMax = 4096
+	// HTTPPathsPerMinute caps distinct HTTP requests per source IP and minute.
+	// HTTP is rate-limited per path (not per service): a scanner that tries 40
+	// exploit URLs in a few seconds is 40 different attacks, not one hit.
+	HTTPPathsPerMinute = 40
 )
 
 type hit struct {
@@ -29,11 +33,17 @@ type hit struct {
 // Tracker rate-limits connection/scan events and tags cross-service probes.
 // login_attempt is never rate-limited.
 type Tracker struct {
-	mu   sync.Mutex
-	now  func() time.Time
-	last map[string]time.Time // ip\x00service → last connection/scan emit
-	hits map[string][]hit     // ip → recent distinct service hits (first-seen order)
-	atk  map[string]time.Time // ip\x00attack\x00kind → last attack emit (bounded)
+	mu    sync.Mutex
+	now   func() time.Time
+	last  map[string]time.Time // ip\x00service → last connection/scan emit
+	hits  map[string][]hit     // ip → recent distinct service hits (first-seen order)
+	atk   map[string]time.Time // ip\x00attack\x00kind → last attack emit (bounded)
+	burst map[string]burst     // ip → HTTP events in the current minute
+}
+
+type burst struct {
+	start time.Time
+	n     int
 }
 
 func New() *Tracker {
@@ -45,10 +55,11 @@ func NewWithClock(now func() time.Time) *Tracker {
 		now = time.Now
 	}
 	return &Tracker{
-		now:  now,
-		last: make(map[string]time.Time),
-		hits: make(map[string][]hit),
-		atk:  make(map[string]time.Time),
+		now:   now,
+		last:  make(map[string]time.Time),
+		hits:  make(map[string][]hit),
+		atk:   make(map[string]time.Time),
+		burst: make(map[string]burst),
 	}
 }
 
@@ -156,7 +167,7 @@ func (t *Tracker) Observe(ev queue.Event) []queue.Event {
 		return out
 	}
 
-	if !t.allowLocked(ev.SourceIP, ev.Service, now) {
+	if !t.allowLocked(ev.SourceIP, t.limitKeyLocked(ev, now), now) {
 		return nil
 	}
 	ev.Username = ""
@@ -169,6 +180,37 @@ func (t *Tracker) Observe(ev queue.Event) []queue.Event {
 		ev.EventType = "connection"
 	}
 	return []queue.Event{ev}
+}
+
+// limitKeyLocked is the per-minute limiter key below the IP: the service, and
+// for HTTP also method and path (bounded by HTTPPathsPerMinute per IP; above
+// that every further request shares one key again).
+func (t *Tracker) limitKeyLocked(ev queue.Event, now time.Time) string {
+	if ev.Service != "http" || ev.Raw == nil {
+		return ev.Service
+	}
+	path, _ := ev.Raw["path"].(string)
+	if path == "" {
+		return ev.Service
+	}
+	method, _ := ev.Raw["method"].(string)
+	if len(t.burst) >= 4096 {
+		for ip, b := range t.burst {
+			if now.Sub(b.start) >= RateInterval {
+				delete(t.burst, ip)
+			}
+		}
+	}
+	b := t.burst[ev.SourceIP]
+	if now.Sub(b.start) >= RateInterval {
+		b = burst{start: now}
+	}
+	if b.n >= HTTPPathsPerMinute {
+		return ev.Service
+	}
+	b.n++
+	t.burst[ev.SourceIP] = b
+	return ev.Service + "\x00" + method + " " + path
 }
 
 func (t *Tracker) allowLocked(ip, service string, now time.Time) bool {

@@ -16,11 +16,73 @@ import (
 	"github.com/j-a-r-n-i-s/honeypot/internal/health"
 	"github.com/j-a-r-n-i-s/honeypot/internal/httpserv"
 	"github.com/j-a-r-n-i-s/honeypot/internal/jarnis"
+	"github.com/j-a-r-n-i-s/honeypot/internal/mailserv"
 	"github.com/j-a-r-n-i-s/honeypot/internal/probe"
 	"github.com/j-a-r-n-i-s/honeypot/internal/queue"
 	"github.com/j-a-r-n-i-s/honeypot/internal/sshserv"
 	"github.com/j-a-r-n-i-s/honeypot/internal/telserv"
+	"github.com/j-a-r-n-i-s/honeypot/internal/tlscert"
 )
+
+// extraServer is an optional decoy (HTTPS, mail). It only joins the health
+// check once its port is open, so a busy port never takes the sensor down.
+type extraServer struct {
+	name string
+	srv  interface {
+		Listen() error
+		Serve() error
+	}
+}
+
+// startExtras opens the HTTPS and mail decoys (all capture-only). Set
+// MAIL_SERVICES=off to skip the mail ports.
+func startExtras(listeners *health.Tracker, report func(queue.Event), designs func() []jarnis.Design, mode func() string) {
+	host := strings.TrimSpace(os.Getenv("MAIL_HOSTNAME"))
+	if host == "" {
+		host = "mail"
+	}
+	tlsCfg, err := tlscert.Config("/var/lib/jarnis-honeypot/tls.pem", host)
+	if err != nil {
+		log.Printf("tls decoy certificate: %v (https and mail tls off)", err)
+	}
+	var extras []extraServer
+	if tlsCfg != nil {
+		extras = append(extras, extraServer{"https", &httpserv.Server{WrapListener: listeners.Wrap("https"), Addr: ":" + strconv.Itoa(envInt("HTTPS_CONTAINER_PORT", 8443)), Designs: designs, Mode: mode, Report: report, TLS: tlsCfg}})
+	}
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("MAIL_SERVICES")), "off") {
+		mail := []struct {
+			name, proto, env string
+			port             int
+			implicitTLS      bool
+		}{
+			{"smtp", "smtp", "SMTP_CONTAINER_PORT", 25, false},
+			{"submission", "smtp", "SUBMISSION_CONTAINER_PORT", 587, false},
+			{"smtps", "smtp", "SMTPS_CONTAINER_PORT", 465, true},
+			{"imap", "imap", "IMAP_CONTAINER_PORT", 143, false},
+			{"imaps", "imap", "IMAPS_CONTAINER_PORT", 993, true},
+			{"pop3", "pop3", "POP3_CONTAINER_PORT", 110, false},
+			{"pop3s", "pop3", "POP3S_CONTAINER_PORT", 995, true},
+		}
+		for _, m := range mail {
+			if m.implicitTLS && tlsCfg == nil {
+				continue
+			}
+			ms := &mailserv.Server{WrapListener: listeners.Wrap(m.name), Addr: ":" + strconv.Itoa(envInt(m.env, m.port)), Proto: m.proto, Hostname: host, StartTLS: tlsCfg, Report: report}
+			if m.implicitTLS {
+				ms.TLS, ms.StartTLS = tlsCfg, nil
+			}
+			extras = append(extras, extraServer{m.name, ms})
+		}
+	}
+	for _, x := range extras {
+		if err := x.srv.Listen(); err != nil {
+			log.Printf("%s listen: %v (skipped)", x.name, err)
+			continue
+		}
+		listeners.Expect(x.name)
+		go func(x extraServer) { log.Fatalf("%s: %v", x.name, x.srv.Serve()) }(x)
+	}
+}
 
 func envInt(k string, def int) int {
 	v := os.Getenv(k)
@@ -218,6 +280,7 @@ func main() {
 	go func() { log.Fatalf("ssh: %v", sshSrv.Serve()) }()
 	go func() { log.Fatalf("telnet: %v", telSrv.Serve()) }()
 	go func() { log.Fatalf("http: %v", httpSrv.Serve()) }()
+	startExtras(listeners, report, designs, mode)
 
 	log.Printf("sensor up ports ssh=:%d telnet=:%d http=:%d", sshPort, telPort, httpPort)
 

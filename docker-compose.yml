@@ -41,6 +41,16 @@ services:
       - "${SSH_HOST_PORT:-22}:22"
       - "${TELNET_HOST_PORT:-23}:23"
       - "${HTTP_HOST_PORT:-8080}:8080"
+      # Optional decoys (more e-mail logins for domain alerts, HTTPS exploits).
+      # Uncomment what this host should offer; the ports must be free on the host.
+      # - "${HTTPS_HOST_PORT:-443}:8443"
+      # - "${SMTP_HOST_PORT:-25}:25"
+      # - "${SUBMISSION_HOST_PORT:-587}:587"
+      # - "${SMTPS_HOST_PORT:-465}:465"
+      # - "${IMAP_HOST_PORT:-143}:143"
+      # - "${IMAPS_HOST_PORT:-993}:993"
+      # - "${POP3_HOST_PORT:-110}:110"
+      # - "${POP3S_HOST_PORT:-995}:995"
 
 volumes:
   jarnis-honeypot-state:

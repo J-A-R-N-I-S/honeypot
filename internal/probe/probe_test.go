@@ -279,3 +279,33 @@ func TestAttackLimiterBounded(t *testing.T) {
 		t.Fatalf("after expiry: %d", len(tr.atk))
 	}
 }
+
+func TestHTTPRateLimitedPerPath(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	tr := NewWithClock(func() time.Time { return now })
+	req := func(path string) int {
+		return len(tr.Observe(queue.Event{
+			Service:   "http",
+			SourceIP:  "198.51.100.80",
+			EventType: "connection",
+			Raw:       map[string]any{"method": "GET", "path": path},
+		}))
+	}
+	if req("/.env") != 1 || req("/SDK/webLanguage") != 1 {
+		t.Fatal("different paths must both be reported")
+	}
+	if req("/.env") != 0 {
+		t.Fatal("same path within a minute must be dropped")
+	}
+	n := 0
+	for i := 0; i < 100; i++ {
+		n += req(fmt.Sprintf("/scan/%d", i))
+	}
+	if n > HTTPPathsPerMinute {
+		t.Fatalf("burst cap: %d events", n)
+	}
+	now = now.Add(RateInterval)
+	if req("/.env") != 1 {
+		t.Fatal("path allowed again after a minute")
+	}
+}
