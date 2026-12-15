@@ -35,6 +35,16 @@ jobs:
             printf '%s\n' "$out" >&2
             exit 1
           fi
+      - name: shellcheck
+        run: |
+          set -euo pipefail
+          ver=0.10.0
+          archive="/tmp/shellcheck-v${ver}.linux.x86_64.tar.xz"
+          curl -fsSL -o "$archive" "https://github.com/koalaman/shellcheck/releases/download/v${ver}/shellcheck-v${ver}.linux.x86_64.tar.xz"
+          echo "6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87  ${archive}" | sha256sum -c -
+          tar -xJf "$archive" -C /tmp
+          "/tmp/shellcheck-v${ver}/shellcheck" --version
+          "/tmp/shellcheck-v${ver}/shellcheck" -S warning scripts/jarnis-honeypot-install.sh
       - name: govulncheck
         run: |
           set -euo pipefail

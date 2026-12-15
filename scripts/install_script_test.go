@@ -1,0 +1,877 @@
+package scripts
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// Obviously fake. Long enough for the installer's full-token check (hpt_ and
+// at least 40 characters, same floor as the portal's full-token check).
+const (
+	installTokenA = "hpt_TEST0123456789abcdef0123456789abcdef"
+	installTokenB = "hpt_TESTOTHER0123456789abcdef0123456789ab"
+)
+
+const installDefaultPorts = "9022:22 9023:23 9080:8080 9443:8443 9025:25 9587:587 9465:465 9143:143 9993:993 9110:110 9995:995"
+
+const installChangedPorts = "2222:22,2323:23,8080:8080,9443:8443,9025:25,9587:587,9465:465,9143:143,9993:993,9110:110,9995:995"
+
+const installPort22 = "22:22,9023:23,9080:8080,9443:8443,9025:25,9587:587,9465:465,9143:143,9993:993,9110:110,9995:995"
+
+func init() {
+	if len(installTokenA) < 40 || !strings.HasPrefix(installTokenA, "hpt_") {
+		panic("installTokenA fixture")
+	}
+	if len(installTokenB) < 40 || !strings.HasPrefix(installTokenB, "hpt_") {
+		panic("installTokenB fixture")
+	}
+}
+
+type installHost struct {
+	t       *testing.T
+	state   string
+	bin     string
+	envFile string
+	script  string
+	docker  bool
+}
+
+func newInstallHost(t *testing.T) *installHost {
+	t.Helper()
+	return newInstallHostOpt(t, true)
+}
+
+func newInstallHostOpt(t *testing.T, withDocker bool) *installHost {
+	t.Helper()
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	dir := t.TempDir()
+	h := &installHost{
+		t:       t,
+		state:   filepath.Join(dir, "state"),
+		bin:     filepath.Join(dir, "bin"),
+		envFile: filepath.Join(dir, "root", "jarnis-honeypot.env"),
+		docker:  withDocker,
+	}
+	for _, d := range []string{h.state, h.bin, filepath.Dir(h.envFile)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script, err := filepath.Abs("jarnis-honeypot-install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.script = script
+	if withDocker {
+		stub, err := filepath.Abs("testdata/docker-install-stub.sh")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(stub, filepath.Join(h.bin, "docker")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeExe(t, h.bin, "id", "#!/bin/sh\nprintf '%s\\n' \"${STUB_UID:-0}\"\n")
+	writeExe(t, h.bin, "uname", "#!/bin/sh\ncase \"${1:-}\" in\n  -s) printf '%s\\n' \"${STUB_OS:-Linux}\" ;;\n  -m) printf '%s\\n' \"${STUB_ARCH:-x86_64}\" ;;\n  *) printf '%s\\n' \"${STUB_OS:-Linux}\" ;;\nesac\n")
+	writeExe(t, h.bin, "ss", "#!/bin/sh\nIFS=', '\nfor p in ${STUB_BUSY_PORTS:-}; do\n  [ -n \"$p\" ] || continue\n  printf 'LISTEN 0 128 0.0.0.0:%s 0.0.0.0:*\\n' \"$p\"\ndone\nexit 0\n")
+	writeExe(t, h.bin, "curl", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${STUB_STATE:?}/curl.log\"\nif [ \"${STUB_ALLOW_DOCKER_INSTALL:-0}\" != 1 ]; then\n  printf '%s\\n' 'curl: blocked in test' >&2\n  exit 1\nfi\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ -z \"$out\" ]; then exit 1; fi\nprintf '%s\\n' '#!/bin/sh' 'exit 0' > \"$out\"\nexit 0\n")
+	return h
+}
+
+func writeExe(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (h *installHost) calls() string {
+	h.t.Helper()
+	b, err := os.ReadFile(filepath.Join(h.state, "calls.log"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ""
+		}
+		h.t.Fatal(err)
+	}
+	return string(b)
+}
+
+func (h *installHost) resetCalls() {
+	h.t.Helper()
+	if err := os.Remove(filepath.Join(h.state, "calls.log")); err != nil && !os.IsNotExist(err) {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *installHost) invocations() [][]string {
+	h.t.Helper()
+	var out [][]string
+	var cur []string
+	for _, line := range strings.Split(h.calls(), "\n") {
+		if line == "---" {
+			if len(cur) > 0 {
+				out = append(out, cur)
+			}
+			cur = nil
+			continue
+		}
+		if line == "" {
+			continue
+		}
+		cur = append(cur, line)
+	}
+	if len(cur) > 0 {
+		out = append(out, cur)
+	}
+	return out
+}
+
+func (h *installHost) assertNoLeak(token, stdout, stderr string) {
+	h.t.Helper()
+	calls := h.calls()
+	leaked := false
+	if token != "" && (strings.Contains(stdout, token) || strings.Contains(stderr, token) || strings.Contains(calls, token)) {
+		leaked = true
+	}
+	if strings.Contains(stdout, "HONEYPOT_TOKEN=") || strings.Contains(stderr, "HONEYPOT_TOKEN=") || strings.Contains(calls, "HONEYPOT_TOKEN=") {
+		leaked = true
+	}
+	if _, err := os.Stat(filepath.Join(h.state, "token-in-environ")); err == nil {
+		leaked = true
+	}
+	if leaked {
+		h.t.Fatalf("FAIL: token appeared in stdout, stderr, docker arguments, or the docker process environment (stdout %d bytes, stderr %d bytes, calls %d bytes)", len(stdout), len(stderr), len(calls))
+	}
+}
+
+func (h *installHost) run(shell, token, tty string, args, extra []string, setsid bool) (int, string, string) {
+	h.t.Helper()
+	if shell == "" {
+		shell = "sh"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmdArgs := append([]string{h.script}, args...)
+	cmd := exec.CommandContext(ctx, shell, cmdArgs...)
+	cmd.Stdin = strings.NewReader("")
+	env := []string{
+		"PATH=" + h.bin + string(os.PathListSeparator) + "/usr/bin:/bin",
+		"STUB_STATE=" + h.state,
+		"ENV_FILE=" + h.envFile,
+		"CONNECT_TIMEOUT=1",
+		"HOME=" + h.state,
+		"TMPDIR=" + h.state,
+	}
+	hasLang := false
+	for _, e := range extra {
+		if strings.HasPrefix(e, "LANG=") || strings.HasPrefix(e, "LC_ALL=") {
+			hasLang = true
+		}
+	}
+	if !hasLang {
+		env = append(env, "LANG=C")
+	}
+	if token != "" {
+		env = append(env, "HONEYPOT_TOKEN="+token)
+	}
+	if tty != "" {
+		path := filepath.Join(h.state, "tty")
+		if err := os.WriteFile(path, []byte(tty), 0o600); err != nil {
+			h.t.Fatal(err)
+		}
+		env = append(env, "JARNIS_TTY="+path)
+	}
+	env = append(env, extra...)
+	cmd.Env = env
+	if setsid {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	out := stdout.String()
+	errOut := stderr.String()
+	h.assertNoLeak(token, out, errOut)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		h.t.Fatalf("installer timed out (stdout %d bytes, stderr %d bytes)", len(out), len(errOut))
+	}
+	code := 0
+	if ee, ok := err.(*exec.ExitError); ok {
+		code = ee.ExitCode()
+	} else if err != nil {
+		h.t.Fatal(err)
+	}
+	return code, out, errOut
+}
+
+func oneLine(t *testing.T, stdout, prefix string) string {
+	t.Helper()
+	s := strings.TrimSuffix(stdout, "\n")
+	if s == "" || strings.Contains(s, "\n") || !strings.HasPrefix(s, prefix) {
+		t.Fatalf("stdout=%q, want one %s line", stdout, prefix)
+	}
+	return s
+}
+
+func (h *installHost) runArgs(inv0 string) [][]string {
+	h.t.Helper()
+	var out [][]string
+	for _, inv := range h.invocations() {
+		if len(inv) > 0 && inv[0] == inv0 {
+			out = append(out, inv)
+		}
+	}
+	return out
+}
+
+func (h *installHost) assertHardenedRun(token string) {
+	h.t.Helper()
+	runs := h.runArgs("run")
+	if len(runs) != 1 {
+		h.t.Fatalf("docker run count=%d", len(runs))
+	}
+	inv := runs[0]
+	need := []string{
+		"--name", "jarnis-honeypot",
+		"--restart", "unless-stopped",
+		"--memory", "64m",
+		"--cpus", "0.25",
+		"--pids-limit", "64",
+		"--read-only",
+		"--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges:true",
+		"--tmpfs", "/tmp:size=8m,mode=1777",
+		"--label", "com.jarnis.honeypot=1",
+		"-v", "jarnis-honeypot-state:/var/lib/jarnis-honeypot",
+		"--env-file", h.envFile,
+		"jarnis/honeypot:latest",
+	}
+	for i := 0; i < len(need); i++ {
+		found := false
+		for _, a := range inv {
+			if a == need[i] {
+				found = true
+				break
+			}
+		}
+		if !found {
+			h.t.Fatalf("FAIL: docker run missing %q", need[i])
+		}
+		if i+1 < len(need) && (need[i] == "--label" || need[i] == "--env-file" || need[i] == "-v" || need[i] == "--name") {
+			ok := false
+			for j, a := range inv {
+				if a == need[i] && j+1 < len(inv) && inv[j+1] == need[i+1] {
+					ok = true
+				}
+			}
+			if !ok {
+				h.t.Fatalf("FAIL: docker run missing %s %s", need[i], need[i+1])
+			}
+		}
+	}
+	for _, a := range inv {
+		if a == "-e" || strings.HasPrefix(a, "--env") && a != "--env-file" {
+			h.t.Fatalf("FAIL: unexpected env argument %q", a)
+		}
+		if token != "" && strings.Contains(a, token) {
+			h.t.Fatal("FAIL: token in docker arguments")
+		}
+	}
+	if h.runArgs("volume") != nil {
+		h.t.Fatal("docker volume was invoked")
+	}
+}
+
+func (h *installHost) published() map[string]bool {
+	h.t.Helper()
+	got := map[string]bool{}
+	for _, inv := range h.runArgs("run") {
+		for i := 0; i < len(inv)-1; i++ {
+			if inv[i] == "-p" {
+				got[inv[i+1]] = true
+			}
+		}
+	}
+	return got
+}
+
+func assertEnvFile(t *testing.T, path, token string) {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("FAIL: env file mode %o, want 600", fi.Mode().Perm())
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "HONEYPOT_TOKEN="+token+"\n" {
+		t.Fatal("FAIL: env file contents")
+	}
+}
+
+func assertScriptGuards(t *testing.T, path string) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`(?m)^[ \t]*umask 077$`).Match(b) {
+		t.Fatal("FAIL: umask 077 missing")
+	}
+	if !regexp.MustCompile(`(?m)^[ \t]*chmod 600 `).Match(b) {
+		t.Fatal("FAIL: chmod 600 missing")
+	}
+	if regexp.MustCompile(`volume[[:space:]]+rm`).Match(b) {
+		t.Fatal("script contains volume rm")
+	}
+	for _, bad := range []string{"ufw", "iptables", "sshd_config", "firewall-cmd", "setenforce"} {
+		if strings.Contains(string(b), bad) {
+			t.Fatalf("script contains %s", bad)
+		}
+	}
+}
+
+func TestInstallDefaultPortsConfirmed(t *testing.T) {
+	shells := []string{"sh"}
+	if _, err := exec.LookPath("bash"); err == nil {
+		shells = append(shells, "bash")
+	}
+	for _, shell := range shells {
+		t.Run(shell, func(t *testing.T) {
+			h := newInstallHost(t)
+			code, stdout, stderr := h.run(shell, installTokenA, "j\n", []string{"--lang", "de"}, nil, false)
+			if code != 0 {
+				t.Fatalf("code=%d\nstdout=%s\nstderr=%s", code, stdout, stderr)
+			}
+			line := oneLine(t, stdout, "Erfolg:")
+			if !strings.Contains(line, "9022") || !strings.Contains(line, "9995") {
+				t.Fatalf("success line missing ports: %s", line)
+			}
+			if !strings.Contains(stderr, "Passen diese Ports") {
+				t.Fatalf("stderr=%s", stderr)
+			}
+			got := h.published()
+			for _, p := range strings.Fields(installDefaultPorts) {
+				if !got[p] {
+					t.Fatalf("missing -p %s in %v", p, got)
+				}
+			}
+			if got["22:22"] || got["2222:22"] {
+				t.Fatalf("unexpected ports %v", got)
+			}
+			h.assertHardenedRun(installTokenA)
+			assertEnvFile(t, h.envFile, installTokenA)
+			assertScriptGuards(t, h.script)
+			if _, err := os.Stat(filepath.Join(h.state, "v", "jarnis-honeypot-state")); err != nil {
+				t.Fatal("state volume was not created")
+			}
+		})
+	}
+}
+
+func TestInstallPortsChanged(t *testing.T) {
+	h := newInstallHost(t)
+	tty := "n\n" + strings.ReplaceAll(installChangedPorts, ",", " ") + "\n"
+	code, stdout, stderr := h.run("sh", installTokenA, tty, []string{"--lang", "de"}, nil, false)
+	if code != 0 {
+		t.Fatalf("code=%d\nstdout=%s\nstderr=%s", code, stdout, stderr)
+	}
+	oneLine(t, stdout, "Erfolg:")
+	got := h.published()
+	if !got["2222:22"] || !got["2323:23"] || !got["8080:8080"] {
+		t.Fatalf("ports %v", got)
+	}
+	if got["9022:22"] || got["9023:23"] {
+		t.Fatalf("default host ports still published: %v", got)
+	}
+	if !strings.Contains(stderr, "elf Zuordnungen") && !strings.Contains(stderr, "Passen diese Ports") {
+		t.Fatalf("stderr=%s", stderr)
+	}
+}
+
+func TestInstallBusyPortIncluding22(t *testing.T) {
+	t.Run("port22", func(t *testing.T) {
+		h := newInstallHost(t)
+		code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de", "--ports", installPort22}, []string{"STUB_BUSY_PORTS=22"}, false)
+		if code == 0 {
+			t.Fatalf("busy port 22 must not succeed: %s", stdout)
+		}
+		line := oneLine(t, stdout, "Fehler:")
+		if !strings.Contains(line, "22") || !strings.Contains(line, "sshd") {
+			t.Fatalf("line=%s", line)
+		}
+		if h.runArgs("run") != nil || h.runArgs("pull") != nil {
+			t.Fatal("container was started despite a busy port")
+		}
+	})
+	t.Run("port9022", func(t *testing.T) {
+		h := newInstallHost(t)
+		code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, []string{"STUB_BUSY_PORTS=9022"}, false)
+		if code == 0 {
+			t.Fatalf("busy port 9022 must not succeed: %s", stdout)
+		}
+		line := oneLine(t, stdout, "Fehler:")
+		if !strings.Contains(line, "9022") {
+			t.Fatalf("line=%s", line)
+		}
+		if strings.Contains(line, " 22") || strings.Contains(line, ": 22") {
+			t.Fatalf("false positive on port 22: %s", line)
+		}
+		if h.runArgs("run") != nil {
+			t.Fatal("container was started despite a busy port")
+		}
+	})
+}
+
+func TestInstallInvalidTokenFormat(t *testing.T) {
+	bad := []string{"hpt_short", "hpt_TEST0123456789abcdef", "not_a_token_0123456789abcdef0123456789abcd"}
+	for _, token := range bad {
+		t.Run(token, func(t *testing.T) {
+			h := newInstallHost(t)
+			code, stdout, _ := h.run("sh", token, "", []string{"--yes", "--lang", "de"}, nil, false)
+			h.assertNoLeak(token, stdout, "")
+			if code == 0 {
+				t.Fatalf("invalid token succeeded: %s", stdout)
+			}
+			line := oneLine(t, stdout, "Fehler:")
+			if !strings.Contains(line, "Format") {
+				t.Fatalf("line=%s", line)
+			}
+			if h.runArgs("run") != nil {
+				t.Fatal("container started")
+			}
+			if _, err := os.Stat(h.envFile); !os.IsNotExist(err) {
+				t.Fatal("env file written for an invalid token")
+			}
+		})
+	}
+}
+
+func TestInstallRejectedToken(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, []string{"STUB_AUTH=reject"}, false)
+	if code == 0 {
+		t.Fatalf("rejected token must not succeed: %s", stdout)
+	}
+	line := oneLine(t, stdout, "Fehler:")
+	if !strings.Contains(line, "abgelehnt") {
+		t.Fatalf("line=%s", line)
+	}
+	if _, err := os.Stat(filepath.Join(h.state, "c", "jarnis-honeypot")); !os.IsNotExist(err) {
+		t.Fatal("rejected container was left in place")
+	}
+	if _, err := os.Stat(filepath.Join(h.state, "v", "jarnis-honeypot-state")); err != nil {
+		t.Fatal("volume removed after rejection")
+	}
+	if h.runArgs("volume") != nil {
+		t.Fatal("volume command invoked")
+	}
+}
+
+func TestInstallMissingToken(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, _ := h.run("sh", "", "", []string{"--yes", "--lang", "de"}, nil, false)
+	if code == 0 {
+		t.Fatalf("missing token succeeded: %s", stdout)
+	}
+	line := oneLine(t, stdout, "Fehler:")
+	if !strings.Contains(line, "kein Token") && !strings.Contains(line, "Kein Token") && !strings.Contains(line, "kein Token") {
+		if !strings.Contains(line, "Token") {
+			t.Fatalf("line=%s", line)
+		}
+	}
+	if h.runArgs("run") != nil || h.runArgs("pull") != nil {
+		t.Fatal("docker pull/run without a token")
+	}
+}
+
+func TestInstallSecondRunIdempotent(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, stderr := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, nil, false)
+	if code != 0 {
+		t.Fatalf("first run code=%d\n%s\n%s", code, stdout, stderr)
+	}
+	marker := filepath.Join(h.state, "v", "jarnis-honeypot-state", "marker")
+	if err := os.WriteFile(marker, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(h.envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envBefore, err := os.ReadFile(h.envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.resetCalls()
+	code, stdout, stderr = h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, nil, false)
+	if code != 0 {
+		t.Fatalf("second run code=%d\n%s\n%s", code, stdout, stderr)
+	}
+	line := oneLine(t, stdout, "Erfolg:")
+	if !strings.Contains(line, "nichts geändert") {
+		t.Fatalf("line=%s", line)
+	}
+	for _, kind := range []string{"run", "rm", "pull", "volume"} {
+		if h.runArgs(kind) != nil {
+			t.Fatalf("second run invoked docker %s", kind)
+		}
+	}
+	after, err := os.Stat(h.envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !before.ModTime().Equal(after.ModTime()) {
+		t.Fatal("env file was rewritten")
+	}
+	envAfter, err := os.ReadFile(h.envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(envBefore, envAfter) {
+		t.Fatal("env file bytes changed")
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil || string(got) != "keep" {
+		t.Fatal("volume marker changed")
+	}
+}
+
+func TestInstallDivergentWithoutReplace(t *testing.T) {
+	t.Run("interactive", func(t *testing.T) {
+		h := newInstallHost(t)
+		code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, nil, false)
+		if code != 0 {
+			t.Fatal(stdout)
+		}
+		h.resetCalls()
+		code, stdout, stderr := h.run("sh", installTokenA, "n\n", []string{"--lang", "de", "--ports", installChangedPorts}, nil, false)
+		if code == 0 {
+			t.Fatalf("divergent change must not succeed: %s", stdout)
+		}
+		line := oneLine(t, stdout, "Fehler:")
+		if !strings.Contains(line, "--replace") {
+			t.Fatalf("line=%s", line)
+		}
+		if !strings.Contains(stderr, "nicht gelöscht") {
+			t.Fatalf("stderr=%s", stderr)
+		}
+		if h.runArgs("run") != nil || h.runArgs("rm") != nil {
+			t.Fatal("container was changed")
+		}
+	})
+	t.Run("noninteractive", func(t *testing.T) {
+		h := newInstallHost(t)
+		code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, nil, false)
+		if code != 0 {
+			t.Fatal(stdout)
+		}
+		h.resetCalls()
+		code, stdout, stderr := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de", "--ports", installChangedPorts}, nil, false)
+		if code == 0 {
+			t.Fatalf("divergent --yes must not succeed: %s", stdout)
+		}
+		oneLine(t, stdout, "Fehler:")
+		if strings.Contains(stderr, "?") {
+			t.Fatalf("non-interactive run asked a question: %s", stderr)
+		}
+		if h.runArgs("run") != nil || h.runArgs("rm") != nil {
+			t.Fatal("container was changed")
+		}
+	})
+	t.Run("token", func(t *testing.T) {
+		h := newInstallHost(t)
+		code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, nil, false)
+		if code != 0 {
+			t.Fatal(stdout)
+		}
+		before, err := os.ReadFile(h.envFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.resetCalls()
+		code, stdout, _ = h.run("sh", installTokenB, "", []string{"--yes", "--lang", "de"}, nil, false)
+		h.assertNoLeak(installTokenA, stdout, "")
+		h.assertNoLeak(installTokenB, stdout, "")
+		if code == 0 {
+			t.Fatalf("token change must not succeed: %s", stdout)
+		}
+		oneLine(t, stdout, "Fehler:")
+		after, err := os.ReadFile(h.envFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatal("env file changed")
+		}
+		if h.runArgs("run") != nil || h.runArgs("rm") != nil {
+			t.Fatal("container was changed")
+		}
+	})
+}
+
+func TestInstallReplaceKeepsVolume(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, nil, false)
+	if code != 0 {
+		t.Fatal(stdout)
+	}
+	marker := filepath.Join(h.state, "v", "jarnis-honeypot-state", "marker")
+	if err := os.WriteFile(marker, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.resetCalls()
+	code, stdout, _ = h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de", "--replace", "--ports", installChangedPorts}, nil, false)
+	if code != 0 {
+		t.Fatalf("replace code=%d\n%s", code, stdout)
+	}
+	oneLine(t, stdout, "Erfolg:")
+	if h.runArgs("rm") == nil || h.runArgs("run") == nil {
+		t.Fatal("replace did not recreate")
+	}
+	if h.runArgs("volume") != nil {
+		t.Fatal("volume command invoked")
+	}
+	got, err := os.ReadFile(marker)
+	if err != nil || string(got) != "keep" {
+		t.Fatal("volume marker lost")
+	}
+	if !h.published()["2222:22"] {
+		t.Fatal("new ports were not published")
+	}
+}
+
+func TestInstallNoTTYNoFlagsAborts(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, _ := h.run("sh", "", "", nil, []string{"LANG=de_DE.UTF-8"}, true)
+	if code == 0 {
+		t.Fatalf("expected abort, got %s", stdout)
+	}
+	line := oneLine(t, stdout, "Fehler:")
+	if !strings.Contains(line, "nicht-interaktiv") {
+		t.Fatalf("line=%s", line)
+	}
+	if h.calls() != "" {
+		t.Fatalf("docker was called: %s", h.calls())
+	}
+}
+
+func TestInstallTokenFlagNotInDockerArgs(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, stderr := h.run("sh", "", "", []string{"--yes", "--lang", "de", "--token", installTokenA}, nil, false)
+	if code != 0 {
+		t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+	}
+	oneLine(t, stdout, "Erfolg:")
+	h.assertNoLeak(installTokenA, stdout, stderr)
+	h.assertHardenedRun(installTokenA)
+}
+
+func TestInstallEnglishSuccess(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes"}, nil, false)
+	if code != 0 {
+		t.Fatal(stdout)
+	}
+	line := oneLine(t, stdout, "Success:")
+	if !strings.Contains(line, "Published ports") || !strings.Contains(line, "9022") {
+		t.Fatalf("line=%s", line)
+	}
+}
+
+func TestInstallLangFromEnvironment(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes"}, []string{"LANG=de_DE.UTF-8"}, false)
+	if code != 0 {
+		t.Fatal(stdout)
+	}
+	oneLine(t, stdout, "Erfolg:")
+}
+
+func TestInstallHelpMentionsProcessList(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, stderr := h.run("sh", "", "", []string{"--help"}, nil, false)
+	if code != 0 {
+		t.Fatalf("code=%d\n%s", code, stdout)
+	}
+	if stderr != "" {
+		t.Fatalf("stderr=%s", stderr)
+	}
+	if !strings.Contains(stdout, "process list") || !strings.Contains(stdout, "HONEYPOT_TOKEN") || !strings.Contains(stdout, "--env-file") {
+		t.Fatalf("help missing warning:\n%s", stdout)
+	}
+	if strings.Contains(stdout, installTokenA) {
+		t.Fatal("help contains a test token")
+	}
+	if h.calls() != "" {
+		t.Fatal("help invoked docker")
+	}
+	code, stdout, _ = h.run("sh", "", "", []string{"--help", "--lang", "de"}, nil, false)
+	if code != 0 || !strings.Contains(stdout, "Prozessliste") {
+		t.Fatalf("german help code=%d\n%s", code, stdout)
+	}
+}
+
+func TestInstallUnknownFlag(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, _ := h.run("sh", "", "", []string{"--definitely-not"}, nil, false)
+	if code == 0 {
+		t.Fatal(stdout)
+	}
+	line := oneLine(t, stdout, "Error:")
+	if !strings.Contains(line, "--help") || !strings.Contains(line, "Unknown option") {
+		t.Fatalf("line=%s", line)
+	}
+	if h.calls() != "" {
+		t.Fatal("docker was called")
+	}
+}
+
+func TestInstallRequiresRoot(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, []string{"STUB_UID=1"}, false)
+	if code == 0 {
+		t.Fatal(stdout)
+	}
+	line := oneLine(t, stdout, "Fehler:")
+	if !strings.Contains(line, "root") {
+		t.Fatalf("line=%s", line)
+	}
+	if h.calls() != "" {
+		t.Fatal("docker was called")
+	}
+}
+
+func TestInstallRejectsUnsupportedArch(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, []string{"STUB_ARCH=armv6l"}, false)
+	if code == 0 {
+		t.Fatal(stdout)
+	}
+	line := oneLine(t, stdout, "Fehler:")
+	if !strings.Contains(line, "armv6l") {
+		t.Fatalf("line=%s", line)
+	}
+	code, stdout, _ = h.run("sh", installTokenA, "", []string{"--yes"}, []string{"STUB_OS=Darwin"}, false)
+	if code == 0 {
+		t.Fatal(stdout)
+	}
+	oneLine(t, stdout, "Error:")
+}
+
+func TestInstallDockerMissing(t *testing.T) {
+	t.Run("noninteractive", func(t *testing.T) {
+		h := newInstallHostOpt(t, false)
+		code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, nil, false)
+		if code == 0 {
+			t.Fatal(stdout)
+		}
+		line := oneLine(t, stdout, "Fehler:")
+		if !strings.Contains(line, "nicht-interaktiv") || !strings.Contains(line, "Docker") {
+			t.Fatalf("line=%s", line)
+		}
+		if _, err := os.Stat(filepath.Join(h.state, "curl.log")); !os.IsNotExist(err) {
+			t.Fatal("docker install was attempted")
+		}
+	})
+	t.Run("decline", func(t *testing.T) {
+		h := newInstallHostOpt(t, false)
+		code, stdout, stderr := h.run("sh", installTokenA, "n\n", []string{"--lang", "de"}, nil, false)
+		if code == 0 {
+			t.Fatal(stdout)
+		}
+		line := oneLine(t, stdout, "Fehler:")
+		if !strings.Contains(line, "Docker") {
+			t.Fatalf("line=%s", line)
+		}
+		if !strings.Contains(stderr, "get.docker.com") {
+			t.Fatalf("stderr=%s", stderr)
+		}
+		if _, err := os.Stat(filepath.Join(h.state, "curl.log")); !os.IsNotExist(err) {
+			t.Fatal("docker install was attempted after decline")
+		}
+	})
+	t.Run("accepts stub", func(t *testing.T) {
+		h := newInstallHostOpt(t, false)
+		code, stdout, _ := h.run("sh", installTokenA, "j\n", []string{"--lang", "de"}, []string{"STUB_ALLOW_DOCKER_INSTALL=1"}, false)
+		if code == 0 {
+			t.Fatalf("stub install cannot produce a real docker: %s", stdout)
+		}
+		oneLine(t, stdout, "Fehler:")
+		b, err := os.ReadFile(filepath.Join(h.state, "curl.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), "https://get.docker.com") {
+			t.Fatalf("curl log=%s", b)
+		}
+	})
+}
+
+func TestInstallNetworkFailureIsNotSuccess(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, []string{"STUB_AUTH=fail"}, false)
+	if code == 0 {
+		t.Fatalf("unconfirmed token must not succeed: %s", stdout)
+	}
+	line := oneLine(t, stdout, "Fehler:")
+	if strings.Contains(line, "angenommen") {
+		t.Fatalf("line=%s", line)
+	}
+	if _, err := os.Stat(filepath.Join(h.state, "v", "jarnis-honeypot-state")); err != nil {
+		t.Fatal("volume removed")
+	}
+}
+
+func TestInstallForgedLogLineIsNotAcceptance(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, []string{"STUB_AUTH=forged"}, false)
+	if code == 0 {
+		t.Fatalf("forged log line must not succeed: %s", stdout)
+	}
+	oneLine(t, stdout, "Fehler:")
+}
+
+func TestInstallWaitingTokenIsNotSuccess(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, []string{"STUB_AUTH=waiting"}, false)
+	if code == 0 {
+		t.Fatalf("waiting token must not succeed: %s", stdout)
+	}
+	oneLine(t, stdout, "Fehler:")
+	if _, err := os.Stat(filepath.Join(h.state, "c", "jarnis-honeypot")); !os.IsNotExist(err) {
+		t.Fatal("waiting container was left in place")
+	}
+}
+
+func TestInstallHiddenTokenPrompt(t *testing.T) {
+	h := newInstallHost(t)
+	tty := "j\n" + installTokenA + "\n"
+	code, stdout, stderr := h.run("sh", "", tty, []string{"--lang", "de"}, nil, false)
+	if code != 0 {
+		t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+	}
+	oneLine(t, stdout, "Erfolg:")
+	h.assertNoLeak(installTokenA, stdout, stderr)
+	if !strings.Contains(stderr, "verdeckt") {
+		t.Fatalf("stderr=%s", stderr)
+	}
+	assertEnvFile(t, h.envFile, installTokenA)
+}
