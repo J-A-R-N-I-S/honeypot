@@ -50,6 +50,35 @@ func newInstallHost(t *testing.T) *installHost {
 	return newInstallHostOpt(t, true)
 }
 
+// hostTools are the external programs the installer and the docker stub call
+// by name. docker is not in this list: the stub is linked on its own, and a
+// test that omits it must not see the runner's /usr/bin/docker either.
+var hostTools = []string{
+	"awk", "cat", "chmod", "cp", "dirname", "grep", "mkdir", "mktemp", "mv", "rm", "sed", "sleep", "sort", "tr",
+}
+
+func linkHostTools(t *testing.T, bin string) {
+	t.Helper()
+	for _, name := range hostTools {
+		if name == "docker" {
+			t.Fatal("refusing to link docker into the hermetic PATH")
+		}
+		src, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatalf("host tool %s: %v", name, err)
+		}
+		if !filepath.IsAbs(src) {
+			src, err = filepath.Abs(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(src, filepath.Join(bin, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func newInstallHostOpt(t *testing.T, withDocker bool) *installHost {
 	t.Helper()
 	if _, err := exec.LookPath("sh"); err != nil {
@@ -73,6 +102,7 @@ func newInstallHostOpt(t *testing.T, withDocker bool) *installHost {
 		t.Fatal(err)
 	}
 	h.script = script
+	linkHostTools(t, h.bin)
 	if withDocker {
 		stub, err := filepath.Abs("testdata/docker-install-stub.sh")
 		if err != nil {
@@ -86,6 +116,7 @@ func newInstallHostOpt(t *testing.T, withDocker bool) *installHost {
 	writeExe(t, h.bin, "uname", "#!/bin/sh\ncase \"${1:-}\" in\n  -s) printf '%s\\n' \"${STUB_OS:-Linux}\" ;;\n  -m) printf '%s\\n' \"${STUB_ARCH:-x86_64}\" ;;\n  *) printf '%s\\n' \"${STUB_OS:-Linux}\" ;;\nesac\n")
 	writeExe(t, h.bin, "ss", "#!/bin/sh\nIFS=', '\nfor p in ${STUB_BUSY_PORTS:-}; do\n  [ -n \"$p\" ] || continue\n  printf 'LISTEN 0 128 0.0.0.0:%s 0.0.0.0:*\\n' \"$p\"\ndone\nexit 0\n")
 	writeExe(t, h.bin, "curl", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${STUB_STATE:?}/curl.log\"\nif [ \"${STUB_ALLOW_DOCKER_INSTALL:-0}\" != 1 ]; then\n  printf '%s\\n' 'curl: blocked in test' >&2\n  exit 1\nfi\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ -z \"$out\" ]; then exit 1; fi\nprintf '%s\\n' '#!/bin/sh' 'exit 0' > \"$out\"\nexit 0\n")
+	h.assertHermeticDocker()
 	return h
 }
 
@@ -166,8 +197,14 @@ func (h *installHost) run(shell, token, tty string, args, extra []string, setsid
 	cmdArgs := append([]string{h.script}, args...)
 	cmd := exec.CommandContext(ctx, shell, cmdArgs...)
 	cmd.Stdin = strings.NewReader("")
+	// PATH is only the temp directory. /usr/bin and /bin are omitted so a
+	// runner's docker cannot be executed. Host tools are symlinks in h.bin.
+	if strings.Contains(h.bin, string(os.PathListSeparator)) {
+		h.t.Fatalf("FAIL: installer PATH must be a single directory, got %s", h.bin)
+	}
+	h.assertHermeticDocker()
 	env := []string{
-		"PATH=" + h.bin + string(os.PathListSeparator) + "/usr/bin:/bin",
+		"PATH=" + h.bin,
 		"STUB_STATE=" + h.state,
 		"ENV_FILE=" + h.envFile,
 		"CONNECT_TIMEOUT=1",
@@ -215,6 +252,45 @@ func (h *installHost) run(shell, token, tty string, args, extra []string, setsid
 		h.t.Fatal(err)
 	}
 	return code, out, errOut
+}
+
+// assertHermeticDocker fails when this PATH can see any docker other than
+// the install stub. With the stub omitted, command -v docker must be empty,
+// including when /usr/bin/docker or /usr/local/bin/docker exists on the host.
+func (h *installHost) assertHermeticDocker() {
+	h.t.Helper()
+	cmd := exec.Command("sh", "-c", "command -v docker || true")
+	cmd.Env = []string{"PATH=" + h.bin, "LC_ALL=C"}
+	out, err := cmd.Output()
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	got := strings.TrimSpace(string(out))
+	if !h.docker {
+		if got != "" {
+			h.t.Fatalf("FAIL: command -v docker is %q; the hermetic PATH must not contain docker", got)
+		}
+		return
+	}
+	want := filepath.Join(h.bin, "docker")
+	if got != want {
+		h.t.Fatalf("FAIL: command -v docker is %q, want the install stub %s", got, want)
+	}
+	resolved, err := filepath.EvalSymlinks(want)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	stub, err := filepath.Abs("testdata/docker-install-stub.sh")
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	stubResolved, err := filepath.EvalSymlinks(stub)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if resolved != stubResolved {
+		h.t.Fatalf("FAIL: docker on PATH resolves to %s, not the install stub (no pull, no run of a host docker)", resolved)
+	}
 }
 
 func oneLine(t *testing.T, stdout, prefix string) string {
@@ -781,11 +857,11 @@ func TestInstallDockerMissing(t *testing.T) {
 		h := newInstallHostOpt(t, false)
 		code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, nil, false)
 		if code == 0 {
-			t.Fatal(stdout)
+			t.Fatalf("FAIL: missing docker must not succeed: %s", stdout)
 		}
 		line := oneLine(t, stdout, "Fehler:")
 		if !strings.Contains(line, "nicht-interaktiv") || !strings.Contains(line, "Docker") {
-			t.Fatalf("line=%s", line)
+			t.Fatalf("FAIL: missing docker was not rejected before any pull or run: %s", line)
 		}
 		if _, err := os.Stat(filepath.Join(h.state, "curl.log")); !os.IsNotExist(err) {
 			t.Fatal("docker install was attempted")
@@ -795,14 +871,14 @@ func TestInstallDockerMissing(t *testing.T) {
 		h := newInstallHostOpt(t, false)
 		code, stdout, stderr := h.run("sh", installTokenA, "n\n", []string{"--lang", "de"}, nil, false)
 		if code == 0 {
-			t.Fatal(stdout)
+			t.Fatalf("FAIL: declined docker install must not succeed: %s", stdout)
 		}
 		line := oneLine(t, stdout, "Fehler:")
 		if !strings.Contains(line, "Docker") {
-			t.Fatalf("line=%s", line)
+			t.Fatalf("FAIL: missing docker was not rejected before any pull or run: %s", line)
 		}
 		if !strings.Contains(stderr, "get.docker.com") {
-			t.Fatalf("stderr=%s", stderr)
+			t.Fatalf("FAIL: docker offer missing from stderr: %s", stderr)
 		}
 		if _, err := os.Stat(filepath.Join(h.state, "curl.log")); !os.IsNotExist(err) {
 			t.Fatal("docker install was attempted after decline")
@@ -812,12 +888,12 @@ func TestInstallDockerMissing(t *testing.T) {
 		h := newInstallHostOpt(t, false)
 		code, stdout, _ := h.run("sh", installTokenA, "j\n", []string{"--lang", "de"}, []string{"STUB_ALLOW_DOCKER_INSTALL=1"}, false)
 		if code == 0 {
-			t.Fatalf("stub install cannot produce a real docker: %s", stdout)
+			t.Fatalf("FAIL: stub install cannot produce a real docker: %s", stdout)
 		}
 		oneLine(t, stdout, "Fehler:")
 		b, err := os.ReadFile(filepath.Join(h.state, "curl.log"))
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("FAIL: docker install was not attempted: %v", err)
 		}
 		if !strings.Contains(string(b), "https://get.docker.com") {
 			t.Fatalf("curl log=%s", b)
