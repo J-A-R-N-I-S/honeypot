@@ -7,7 +7,7 @@
 # honors go.mod. Local builds may omit GO_VERSION; the digest still
 # selects that index.
 ARG GO_VERSION
-ARG GOLANG_DIGEST=sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+ARG GOLANG_DIGEST=sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868
 FROM golang:${GO_VERSION:+$GO_VERSION-}alpine3.24@${GOLANG_DIGEST} AS build
 WORKDIR /src
 ENV GOTOOLCHAIN=auto
