@@ -116,6 +116,9 @@ func newInstallHostOpt(t *testing.T, withDocker bool) *installHost {
 	writeExe(t, h.bin, "uname", "#!/bin/sh\ncase \"${1:-}\" in\n  -s) printf '%s\\n' \"${STUB_OS:-Linux}\" ;;\n  -m) printf '%s\\n' \"${STUB_ARCH:-x86_64}\" ;;\n  *) printf '%s\\n' \"${STUB_OS:-Linux}\" ;;\nesac\n")
 	writeExe(t, h.bin, "ss", "#!/bin/sh\nIFS=', '\nfor p in ${STUB_BUSY_PORTS:-}; do\n  [ -n \"$p\" ] || continue\n  printf 'LISTEN 0 128 0.0.0.0:%s 0.0.0.0:*\\n' \"$p\"\ndone\nexit 0\n")
 	writeExe(t, h.bin, "curl", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${STUB_STATE:?}/curl.log\"\nif [ \"${STUB_ALLOW_DOCKER_INSTALL:-0}\" != 1 ]; then\n  printf '%s\\n' 'curl: blocked in test' >&2\n  exit 1\nfi\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ -z \"$out\" ]; then exit 1; fi\nprintf '%s\\n' '#!/bin/sh' 'exit 0' > \"$out\"\nexit 0\n")
+	writeExe(t, h.bin, "stty", "#!/bin/sh\nif [ \"${STUB_STTY_FAIL:-0}\" = 1 ]; then\n  printf '%s\\n' 'stty: failed' >&2\n  exit 1\nfi\nexit 0\n")
+	writeExe(t, h.bin, "systemctl", "#!/bin/sh\nprintf '%s\\n' \"systemctl $*\" >> \"${STUB_STATE:?}/host-admin.log\"\nexit 99\n")
+	writeExe(t, h.bin, "sshd", "#!/bin/sh\nprintf '%s\\n' \"sshd $*\" >> \"${STUB_STATE:?}/host-admin.log\"\nexit 99\n")
 	h.assertHermeticDocker()
 	return h
 }
@@ -417,9 +420,38 @@ func assertScriptGuards(t *testing.T, path string) {
 	if regexp.MustCompile(`volume[[:space:]]+rm`).Match(b) {
 		t.Fatal("script contains volume rm")
 	}
-	for _, bad := range []string{"ufw", "iptables", "sshd_config", "firewall-cmd", "setenforce"} {
+	for _, bad := range []string{"ufw", "iptables", "firewall-cmd", "setenforce", "systemctl", "/etc/ssh"} {
 		if strings.Contains(string(b), bad) {
 			t.Fatalf("script contains %s", bad)
+		}
+	}
+}
+
+func (h *installHost) assertNoHostAdmin() {
+	h.t.Helper()
+	b, err := os.ReadFile(filepath.Join(h.state, "host-admin.log"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return
+		}
+		h.t.Fatal(err)
+	}
+	h.t.Fatalf("FAIL: sshd or systemctl was invoked: %s", b)
+}
+
+const installVPSPorts = "22:22 23:23 80:8080 9443:8443 9025:25 9587:587 9465:465 9143:143 9993:993 9110:110 9995:995"
+
+func (h *installHost) assertVPSPorts() {
+	h.t.Helper()
+	got := h.published()
+	for _, p := range strings.Fields(installVPSPorts) {
+		if !got[p] {
+			h.t.Fatalf("FAIL: --vps did not select ports 22/23/80 (missing %s in %v)", p, got)
+		}
+	}
+	for _, p := range []string{"9022:22", "9023:23", "9080:8080"} {
+		if got[p] {
+			h.t.Fatalf("FAIL: --vps stayed on the standard ports (%s in %v)", p, got)
 		}
 	}
 }
@@ -749,15 +781,127 @@ func TestInstallNoTTYNoFlagsAborts(t *testing.T) {
 	}
 }
 
-func TestInstallTokenFlagNotInDockerArgs(t *testing.T) {
+func TestInstallTokenFlagRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "separate", args: []string{"--yes", "--lang", "de", "--token", installTokenA}},
+		{name: "equals", args: []string{"--yes", "--lang", "de", "--token=" + installTokenA}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newInstallHost(t)
+			args := tc.args
+			code, stdout, stderr := h.run("sh", "", "", args, nil, false)
+			h.assertNoLeak(installTokenA, stdout, stderr)
+			if strings.Contains(stdout, installTokenA) || strings.Contains(stderr, installTokenA) {
+				t.Fatalf("FAIL: --token value appeared in output")
+			}
+			if code == 0 {
+				t.Fatalf("FAIL: --token was accepted: %s", stdout)
+			}
+			line := oneLine(t, stdout, "Fehler:")
+			if !strings.Contains(line, "--token-file") || !strings.Contains(line, "HONEYPOT_TOKEN") || !strings.Contains(line, "Prozessliste") {
+				t.Fatalf("FAIL: --token was accepted or the error omitted the alternatives: %s", line)
+			}
+			if h.runArgs("pull") != nil || h.runArgs("run") != nil {
+				t.Fatal("docker was called")
+			}
+		})
+	}
+}
+
+func TestInstallTokenFile(t *testing.T) {
 	h := newInstallHost(t)
-	code, stdout, stderr := h.run("sh", "", "", []string{"--yes", "--lang", "de", "--token", installTokenA}, nil, false)
+	path := filepath.Join(h.state, "token.file")
+	if err := os.WriteFile(path, []byte(installTokenA+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := h.run("sh", "", "", []string{"--yes", "--lang", "de", "--token-file", path}, nil, false)
 	if code != 0 {
 		t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
 	}
 	oneLine(t, stdout, "Erfolg:")
 	h.assertNoLeak(installTokenA, stdout, stderr)
 	h.assertHardenedRun(installTokenA)
+	assertEnvFile(t, h.envFile, installTokenA)
+}
+
+func TestInstallSttyFailureDoesNotReadToken(t *testing.T) {
+	h := newInstallHost(t)
+	tty := "j\n" + installTokenA + "\n"
+	code, stdout, stderr := h.run("sh", "", tty, []string{"--lang", "de"}, []string{"STUB_STTY_FAIL=1"}, false)
+	h.assertNoLeak(installTokenA, stdout, stderr)
+	if code == 0 {
+		t.Fatalf("FAIL: token was read visibly after stty failed: %s", stdout)
+	}
+	line := oneLine(t, stdout, "Fehler:")
+	if !strings.Contains(line, "stty") || !strings.Contains(line, "--token-file") || !strings.Contains(line, "HONEYPOT_TOKEN") {
+		t.Fatalf("FAIL: token was read visibly after stty failed: %s", line)
+	}
+	if strings.Contains(line, "verdeckt") && strings.Contains(stdout, installTokenA) {
+		t.Fatalf("FAIL: token was read visibly after stty failed: %s", stdout)
+	}
+	if h.runArgs("pull") != nil || h.runArgs("run") != nil {
+		t.Fatal("docker was called")
+	}
+	if _, err := os.Stat(h.envFile); !os.IsNotExist(err) {
+		t.Fatal("env file written")
+	}
+}
+
+func TestInstallVPSFlag(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, stderr := h.run("sh", installTokenA, "", []string{"--yes", "--vps", "--lang", "de"}, nil, false)
+	if code != 0 {
+		t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+	}
+	line := oneLine(t, stdout, "Erfolg:")
+	if !strings.Contains(line, "22") {
+		t.Fatalf("line=%s", line)
+	}
+	h.assertVPSPorts()
+	if !strings.Contains(stderr, "sshd_config") || !strings.Contains(stderr, "kollidiert") {
+		t.Fatalf("FAIL: VPS warning missing: %s", stderr)
+	}
+	h.assertNoHostAdmin()
+	assertScriptGuards(t, h.script)
+}
+
+func TestInstallVPSDialog(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, stderr := h.run("sh", installTokenA, "v\n", []string{"--lang", "de"}, nil, false)
+	if code != 0 {
+		t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+	}
+	oneLine(t, stdout, "Erfolg:")
+	h.assertVPSPorts()
+	if !strings.Contains(stderr, "sshd_config") || !strings.Contains(stderr, "[V]PS") {
+		t.Fatalf("FAIL: VPS dialog warning missing: %s", stderr)
+	}
+	h.assertNoHostAdmin()
+}
+
+func TestInstallVPSPort22Busy(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, stderr := h.run("sh", installTokenA, "", []string{"--yes", "--vps", "--lang", "de"}, []string{"STUB_BUSY_PORTS=22"}, false)
+	if code == 0 {
+		t.Fatalf("FAIL: busy port 22 must not succeed: %s", stdout)
+	}
+	line := oneLine(t, stdout, "Fehler:")
+	for _, part := range []string{"Port 22", "sshd", "sshd_config", "Firewall", "neue Verbindung", "nichts gestartet"} {
+		if !strings.Contains(line, part) {
+			t.Fatalf("FAIL: port 22 warning missing %q: %s", part, line)
+		}
+	}
+	if h.runArgs("pull") != nil || h.runArgs("run") != nil {
+		t.Fatal("container was started despite a busy port")
+	}
+	h.assertNoHostAdmin()
+	if strings.Contains(stderr, "systemctl") {
+		t.Fatalf("stderr=%s", stderr)
+	}
 }
 
 func TestInstallEnglishSuccess(t *testing.T) {

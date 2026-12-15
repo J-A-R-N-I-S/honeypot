@@ -31,8 +31,9 @@ umask 077
 LANG_CODE=en
 YES=0
 REPLACE=0
+VPS=0
 TOKEN=
-TOKEN_FROM_FLAG=0
+TOKEN_FILE=
 PORTS_ARG=
 IMAGE=jarnis/honeypot:latest
 CONNECT_TIMEOUT=${CONNECT_TIMEOUT:-60}
@@ -48,6 +49,7 @@ BUSY_CSV=
 OURS=
 PORTS=
 DEFAULT_PORTS='9022:22 9023:23 9080:8080 9443:8443 9025:25 9587:587 9465:465 9143:143 9993:993 9110:110 9995:995'
+VPS_PORTS='22:22 23:23 80:8080 9443:8443 9025:25 9587:587 9465:465 9143:143 9993:993 9110:110 9995:995'
 PORT_FMT='{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostPort}}:{{$p}}{{"\n"}}{{end}}{{end}}'
 ENV_FMT='{{range .Config.Env}}{{println .}}{{end}}'
 
@@ -90,25 +92,31 @@ Am Ende steht genau eine Zeile: Erfolg oder Fehler.
 Optionen:
   -h, --help                 diese Hilfe (keine Änderung)
   --yes, -y                  Standard-Ports, keine Rückfragen
+  --vps                      Host-Ports 22, 23 und 80 statt 9022, 9023
+                             und 9080. Die übrigen Ports bleiben.
+                             Port 22 kollidiert mit sshd.
   --ports LISTE              Host:Container, Komma oder Leerzeichen
                              (alle elf Container-Ports genau einmal)
-  --token TOKEN              Token. Achtung: der Wert steht in der
-                             Prozessliste. Bevorzugen Sie die
-                             Umgebungsvariable HONEYPOT_TOKEN oder die
-                             verdeckte Eingabe.
+  --token-file DATEI         Token aus der ersten Zeile einer Datei
   --replace                  bestehenden Container ersetzen, wenn Ports
                              oder Token abweichen (Volume bleibt)
   --lang de|en               Sprache (sonst LANG bzw. LC_ALL)
   --connect-timeout SEK      Wartezeit auf die Annahme (Vorgabe 60, 1–120)
   --image NAME               nur jarnis/honeypot auf Docker Hub
 
-Der Token geht an Docker ausschließlich über --env-file
-(/root/jarnis-honeypot.env, Modus 600). Ein --token-Wert steht in der
-Prozessliste; HONEYPOT_TOKEN oder die verdeckte Eingabe tun das nicht.
+Die Option --token wird abgelehnt, weil der Wert in der Prozessliste
+stünde. Übergeben Sie den Token über HONEYPOT_TOKEN, --token-file oder
+die verdeckte Eingabe. Der Token geht an Docker ausschließlich über
+--env-file (/root/jarnis-honeypot.env, Modus 600).
 Eingaben kommen von /dev/tty, damit curl … | sh funktioniert.
+Schlägt die verdeckte Eingabe fehl, wird der Token nicht sichtbar
+gelesen.
 Ohne Terminal und ohne Flags bricht das Skript ab.
-sshd und die Firewall werden nicht verändert. Das Volume
-jarnis-honeypot-state wird nie gelöscht.
+--vps belegt Port 22. sshd vorher auf einen anderen Port verlegen:
+Port in sshd_config ändern, die Firewall für den neuen Port freigeben,
+sshd neu laden, die neue Verbindung testen und erst dann die alte
+schließen. Dieses Skript ändert sshd, seine Konfiguration und die
+Firewall nicht. Das Volume jarnis-honeypot-state wird nie gelöscht.
 
 Beispiel (Token in der Umgebung, nicht in der Befehlszeile):
   sh jarnis-honeypot-install.sh --yes
@@ -124,23 +132,29 @@ The script ends with exactly one line: success or failure.
 Options:
   -h, --help                 show this help (no changes)
   --yes, -y                  default ports, no questions
+  --vps                      host ports 22, 23 and 80 instead of 9022,
+                             9023 and 9080. The other ports stay.
+                             Port 22 collides with sshd.
   --ports LIST               host:container pairs, commas or spaces
                              (each of the eleven container ports once)
-  --token TOKEN              token. Warning: the value is visible in the
-                             process list. Prefer the HONEYPOT_TOKEN
-                             environment variable or the hidden prompt.
+  --token-file FILE          token from the first line of a file
   --replace                  recreate the container when ports or token
                              differ (the volume is kept)
   --lang de|en               language (otherwise LANG or LC_ALL)
   --connect-timeout SECONDS  how long to wait for acceptance (default 60, 1–120)
   --image NAME               Docker Hub jarnis/honeypot only
 
-Docker receives the token only via --env-file
-(/root/jarnis-honeypot.env, mode 600). A --token value is visible in
-the process list; HONEYPOT_TOKEN and the hidden prompt are not.
+The option --token is rejected because the value would be visible in
+the process list. Pass the token with HONEYPOT_TOKEN, --token-file, or
+the hidden prompt. Docker receives the token only via --env-file
+(/root/jarnis-honeypot.env, mode 600).
 Prompts are read from /dev/tty so curl … | sh works.
+If the hidden prompt cannot turn echo off, the token is not read visibly.
 With no terminal and no flags the script stops.
-sshd and the firewall are never changed. The volume
+--vps publishes port 22. Move sshd to another port first: change the
+port in sshd_config, open the firewall for the new port, reload sshd,
+test the new connection, and only then close the old one. This script
+never changes sshd, its configuration, or the firewall. The volume
 jarnis-honeypot-state is never deleted.
 
 Example (token in the environment, not on the command line):
@@ -247,9 +261,25 @@ msg_docker_down() {
 
 msg_ports_offer() {
     if [ "$LANG_CODE" = de ]; then
-        printf 'Standard-Ports (Host:Container): %s. Passen diese Ports? [J/n]' "$DEFAULT_PORTS"
+        printf 'Standard-Ports (Host:Container): %s. Passen diese Ports? [S]tandard, [V]PS (22, 23 und 80 statt 9022, 9023 und 9080; Port 22 kollidiert mit sshd) oder [n]eue Liste.' "$DEFAULT_PORTS"
     else
-        printf 'Default ports (host:container): %s. Are these ports correct? [Y/n]' "$DEFAULT_PORTS"
+        printf 'Default ports (host:container): %s. Are these ports correct? [S]tandard, [V]PS (22, 23 and 80 instead of 9022, 9023 and 9080; port 22 collides with sshd) or [n]ew list.' "$DEFAULT_PORTS"
+    fi
+}
+
+msg_vps_warn() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Warnung: Die VPS-Ports belegen Port 22. Das kollidiert mit sshd. sshd vorher auf einen anderen Port verlegen: Port in sshd_config ändern, die Firewall für den neuen Port freigeben, sshd neu laden, die neue Verbindung testen und erst dann die alte schließen. Dieses Skript ändert sshd nicht.'
+    else
+        printf '%s' 'Warning: The VPS ports publish port 22. That collides with sshd. Move sshd to another port first: change the port in sshd_config, open the firewall for the new port, reload sshd, test the new connection, and only then close the old one. This script does not change sshd.'
+    fi
+}
+
+msg_port22() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Fehler: Port 22 ist belegt und kollidiert mit sshd. Es wurde nichts gestartet. sshd und seine Konfiguration wurden nicht verändert. sshd vorher auf einen anderen Port verlegen: Port in sshd_config ändern, die Firewall für den neuen Port freigeben, sshd neu laden, die neue Verbindung testen und erst dann die alte schließen.'
+    else
+        printf '%s' 'Error: Port 22 is in use and collides with sshd. Nothing was started. sshd and its configuration were not changed. Move sshd to another port first: change the port in sshd_config, open the firewall for the new port, reload sshd, test the new connection, and only then close the old one.'
     fi
 }
 
@@ -287,9 +317,33 @@ msg_token_prompt() {
 
 msg_missing_token() {
     if [ "$LANG_CODE" = de ]; then
-        printf '%s' 'Fehler: Es wurde kein Token übergeben. Setzen Sie die Umgebungsvariable HONEYPOT_TOKEN, nutzen Sie die verdeckte Eingabe an einem Terminal, oder siehe --help. Es wurde kein Container gestartet.'
+        printf '%s' 'Fehler: Es wurde kein Token übergeben. Setzen Sie die Umgebungsvariable HONEYPOT_TOKEN, verwenden Sie --token-file oder die verdeckte Eingabe an einem Terminal. Die Option --token wird nicht angenommen. Es wurde kein Container gestartet.'
     else
-        printf '%s' 'Error: No token was provided. Set the HONEYPOT_TOKEN environment variable, use the hidden prompt on a terminal, or see --help. No container was started.'
+        printf '%s' 'Error: No token was provided. Set the HONEYPOT_TOKEN environment variable, use --token-file, or the hidden prompt on a terminal. The option --token is not accepted. No container was started.'
+    fi
+}
+
+msg_stty_failed() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Fehler: Die verdeckte Eingabe ist nicht möglich, weil stty -echo fehlgeschlagen ist. Der Token wird nicht sichtbar eingelesen. Setzen Sie HONEYPOT_TOKEN oder verwenden Sie --token-file. Es wurde nichts geändert.'
+    else
+        printf '%s' 'Error: The hidden prompt is not available because stty -echo failed. The token is not read visibly. Set HONEYPOT_TOKEN or use --token-file. Nothing was changed.'
+    fi
+}
+
+msg_token_file() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Fehler: Die Token-Datei kann nicht gelesen werden. Erwartet wird eine normale, lesbare Datei. Ein Symlink wird abgelehnt. Es wurde nichts geändert.'
+    else
+        printf '%s' 'Error: The token file cannot be read. A regular readable file is required. A symlink is refused. Nothing was changed.'
+    fi
+}
+
+msg_token_flag() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Die Option --token ist nicht erlaubt, weil der Wert in der Prozessliste stünde. Setzen Sie HONEYPOT_TOKEN, verwenden Sie --token-file oder die verdeckte Eingabe.'
+    else
+        printf '%s' 'The option --token is not allowed, because the value would be visible in the process list. Set HONEYPOT_TOKEN, use --token-file, or the hidden prompt.'
     fi
 }
 
@@ -454,23 +508,44 @@ read_line() {
 }
 
 read_secret() {
-    _hide=0
-    if stty -echo <&3 2>/dev/null; then
-        _hide=1
+    if ! stty -echo <&3 2>/dev/null; then
+        result 1 "$(msg_stty_failed)"
     fi
     SECRET=
     IFS= read -r SECRET <&3 || SECRET=
     SECRET=$(printf '%s' "$SECRET" | tr -d '\r')
     SECRET=$(trim "$SECRET")
-    if [ "$_hide" = 1 ]; then
-        stty echo <&3 2>/dev/null || true
-        printf '\n' >&2
+    stty echo <&3 2>/dev/null || true
+    printf '\n' >&2
+}
+
+load_token_file() {
+    if [ -z "$1" ] || [ -L "$1" ] || [ ! -f "$1" ] || [ ! -r "$1" ]; then
+        result 1 "$(msg_token_file)"
     fi
+    TOKEN=
+    IFS= read -r TOKEN <"$1" || TOKEN=
+    TOKEN=$(printf '%s' "$TOKEN" | tr -d '\r')
+    TOKEN=$(trim "$TOKEN")
 }
 
 is_yes() {
     case "$1" in
         y|Y|j|J|ja|Ja|JA|yes|Yes|YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_vps() {
+    case "$1" in
+        v|V|vps|VPS|Vps) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_standard_ports() {
+    case "$1" in
+        s|S|standard|Standard|STANDARD) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -672,6 +747,13 @@ ports_free() {
     return 0
 }
 
+busy_is_port_22() {
+    case " $BUSY_CSV " in
+        *" 22 "*|*" 22,"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 write_env() {
     _dir=$(dirname "$ENV_FILE")
     if [ -L "$ENV_FILE" ] || [ -L "$_dir" ]; then
@@ -798,6 +880,10 @@ while [ $# -gt 0 ]; do
             fi
             shift 2
             ;;
+        --vps)
+            VPS=1
+            shift
+            ;;
         --ports)
             if [ $# -lt 2 ]; then
                 bi_usage "Die Option --ports braucht eine Portliste." "Option --ports needs a port list."
@@ -805,13 +891,22 @@ while [ $# -gt 0 ]; do
             PORTS_ARG=$2
             shift 2
             ;;
-        --token)
-            if [ $# -lt 2 ]; then
-                bi_usage "Die Option --token braucht einen Wert. Bevorzugen Sie die Umgebungsvariable HONEYPOT_TOKEN." "Option --token needs a value. Prefer the HONEYPOT_TOKEN environment variable."
+        --token-file)
+            if [ $# -lt 2 ] || [ -z "$2" ]; then
+                bi_usage "Die Option --token-file braucht einen Dateipfad." "Option --token-file needs a file path."
             fi
-            TOKEN=$2
-            TOKEN_FROM_FLAG=1
+            TOKEN_FILE=$2
             shift 2
+            ;;
+        --token-file=*)
+            TOKEN_FILE=${1#--token-file=}
+            if [ -z "$TOKEN_FILE" ]; then
+                bi_usage "Die Option --token-file braucht einen Dateipfad." "Option --token-file needs a file path."
+            fi
+            shift
+            ;;
+        --token|--token=*)
+            bi_usage "$(msg_token_flag)" "$(msg_token_flag)"
             ;;
         --image)
             if [ $# -lt 2 ]; then
@@ -843,15 +938,18 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if [ -z "$TOKEN" ] && [ -n "${HONEYPOT_TOKEN:-}" ]; then
-    TOKEN=$HONEYPOT_TOKEN
-fi
-unset HONEYPOT_TOKEN || true
-
 if [ "$WANT_HELP" = 1 ]; then
+    unset HONEYPOT_TOKEN || true
     usage
     exit 0
 fi
+
+if [ -n "$TOKEN_FILE" ]; then
+    load_token_file "$TOKEN_FILE"
+elif [ -z "$TOKEN" ] && [ -n "${HONEYPOT_TOKEN:-}" ]; then
+    TOKEN=$HONEYPOT_TOKEN
+fi
+unset HONEYPOT_TOKEN || true
 
 case "$CONNECT_TIMEOUT" in
     ''|*[!0-9]*|0*)
@@ -875,12 +973,16 @@ case "$IMAGE" in
         ;;
 esac
 
+if [ "$VPS" = 1 ] && [ -n "$PORTS_ARG" ]; then
+    bi_usage "Die Optionen --vps und --ports schließen sich aus." "The options --vps and --ports are mutually exclusive."
+fi
+
 HAS_ACTION=0
-if [ "$YES" = 1 ] || [ -n "$PORTS_ARG" ] || [ "$TOKEN_FROM_FLAG" = 1 ] || [ "$REPLACE" = 1 ]; then
+if [ "$YES" = 1 ] || [ -n "$PORTS_ARG" ] || [ "$REPLACE" = 1 ] || [ "$VPS" = 1 ] || [ -n "$TOKEN_FILE" ]; then
     HAS_ACTION=1
 fi
 NEED_TTY=0
-if [ "$YES" != 1 ] && [ -z "$PORTS_ARG" ]; then
+if [ "$YES" != 1 ] && [ -z "$PORTS_ARG" ] && [ "$VPS" != 1 ]; then
     NEED_TTY=1
 fi
 if [ -z "$TOKEN" ] && [ "$YES" != 1 ]; then
@@ -918,12 +1020,18 @@ fi
 
 if [ -n "$PORTS_ARG" ]; then
     PORTS=$(printf '%s' "$PORTS_ARG" | tr ',' ' ')
+elif [ "$VPS" = 1 ]; then
+    prompt "$(msg_vps_warn)"
+    PORTS=$VPS_PORTS
 elif [ "$YES" = 1 ]; then
     PORTS=$DEFAULT_PORTS
 else
     prompt "$(msg_ports_offer)"
     read_line
-    if is_yes "$REPLY" || [ -z "$REPLY" ]; then
+    if is_vps "$REPLY"; then
+        prompt "$(msg_vps_warn)"
+        PORTS=$VPS_PORTS
+    elif is_yes "$REPLY" || is_standard_ports "$REPLY" || [ -z "$REPLY" ]; then
         PORTS=$DEFAULT_PORTS
     elif is_no "$REPLY"; then
         prompt "$(msg_ports_enter)"
@@ -989,6 +1097,9 @@ if [ "$EXISTED" = 1 ]; then
 fi
 
 if ! ports_free; then
+    if busy_is_port_22; then
+        result 1 "$(msg_port22)"
+    fi
     result 1 "$(msg_busy "$BUSY_CSV")"
 fi
 

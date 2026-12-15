@@ -49,7 +49,9 @@ sha256sum -c SHA256SUMS
 sh jarnis-honeypot-install.sh
 ```
 
-From a clone, `sh scripts/jarnis-honeypot-install.sh` is the same script. It asks whether the default published ports (9022:22, 9023:23, 9080:8080, 9443:8443, 9025:25, 9587:587, 9465:465, 9143:143, 9993:993, 9110:110, 9995:995) are right, then reads the `hpt_…` token with echo off. German (Sie) or English follows `LANG` / `LC_ALL`, or `--lang de|en`. Prompts come from `/dev/tty`, so a piped download still works.
+From a clone, `sh scripts/jarnis-honeypot-install.sh` is the same script. It asks whether the default published ports (9022:22, 9023:23, 9080:8080, 9443:8443, 9025:25, 9587:587, 9465:465, 9143:143, 9993:993, 9110:110, 9995:995) are right. Answer `v` for the VPS set instead: 22:22, 23:23 and 80:8080, with the other eight ports unchanged. The same choice is `--vps`. Port 22 collides with sshd. Move sshd first (change the port in `sshd_config`, open the firewall for the new port, reload sshd, test the new connection, and only then close the old one). If port 22 is already in use, the installer stops and starts nothing. It never changes sshd, `sshd_config`, or the firewall.
+
+The `hpt_…` token is read with echo off. If `stty -echo` fails, the script stops and does not read the token visibly. German (Sie) or English follows `LANG` / `LC_ALL`, or `--lang de|en`. Prompts come from `/dev/tty`, so a piped download still works.
 
 Non-interactive (the token stays in the environment, not on the command line):
 
@@ -57,7 +59,7 @@ Non-interactive (the token stays in the environment, not on the command line):
 sh jarnis-honeypot-install.sh --yes
 ```
 
-Set `HONEYPOT_TOKEN` in the environment before that command. `--token` exists, but its value is visible in the process list; `--help` says so. Prefer the environment variable or the hidden prompt. Docker receives the token only through `--env-file` (`/root/jarnis-honeypot.env`, mode 600). A second run with the same token and ports does not recreate the container and does not delete the volume `jarnis-honeypot-state`. Different ports or a different token need a confirmation or `--replace`. The script never changes sshd or the firewall. Without a terminal and without flags it stops and tells you to use the non-interactive mode.
+Set `HONEYPOT_TOKEN` in the environment before that command, or pass `--token-file` with a file that holds the token on its first line. `--token` is rejected: a value there would be visible in the process list, and the error does not repeat it. Docker receives the token only through `--env-file` (`/root/jarnis-honeypot.env`, mode 600). A second run with the same token and ports does not recreate the container and does not delete the volume `jarnis-honeypot-state`. Different ports or a different token need a confirmation or `--replace`. Without a terminal and without flags it stops and tells you to use the non-interactive mode.
 
 ### Docker (Hub)
 
