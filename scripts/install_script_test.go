@@ -1934,22 +1934,130 @@ func TestInstallCodeRedeemWaitsForReplaceAnswer(t *testing.T) {
 		assertEnvFile(t, h.envFile, installTokenA)
 	})
 	t.Run("same-ports", func(t *testing.T) {
-		h := installFirst(t)
-		rawURL, ca, cap := newRedeemServer(t, "200")
-		code, stdout, stderr := h.run("sh", "", "", []string{"--lang", "de", "--install-code", installCode}, redeemEnv(rawURL, ca), false)
-		h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
-		if code != 0 {
-			t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
-		}
-		line := oneLine(t, stdout, "Erfolg:")
-		if !strings.Contains(line, "nichts geändert") {
-			t.Fatalf("line=%s", line)
-		}
-		assertRedeemRequest(t, cap, installCode)
-		if h.runArgs("run") != nil || h.runArgs("rm") != nil {
-			t.Fatal("unchanged install recreated the container")
-		}
+		t.Run("decline", func(t *testing.T) {
+			h := installFirst(t)
+			rawURL, ca, cap := newRedeemServer(t, "200")
+			before, err := os.ReadFile(h.envFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, stdout, stderr := h.run("sh", "", "n\n", []string{"--lang", "de", "--install-code", installCode}, redeemEnv(rawURL, ca), false)
+			h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+			if cap.hit != 0 || h.curlLog() != "" {
+				t.Fatal("FAIL: install code was redeemed when the replace was declined")
+			}
+			if code == 0 {
+				t.Fatalf("FAIL: same-port decline reported success: %s", stdout)
+			}
+			line := oneLine(t, stdout, "Fehler:")
+			if !strings.Contains(line, "nichts geändert") || !strings.Contains(line, "--replace") {
+				t.Fatalf("FAIL: decline message missing: %s", line)
+			}
+			if strings.Contains(line, "Code ist verbraucht") {
+				t.Fatal("FAIL: declined replace claimed the code was used")
+			}
+			if h.runArgs("run") != nil || h.runArgs("rm") != nil || h.runArgs("pull") != nil {
+				t.Fatal("FAIL: declined replace changed the container")
+			}
+			after, err := os.ReadFile(h.envFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Fatal("env file changed")
+			}
+		})
+		t.Run("confirm", func(t *testing.T) {
+			h := installFirst(t)
+			rawURL, ca, cap := newRedeemServer(t, "200")
+			code, stdout, stderr := h.run("sh", "", "j\n", []string{"--lang", "de", "--install-code", installCode}, redeemEnv(rawURL, ca), false)
+			h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+			if strings.Contains(stdout, "nichts geändert") {
+				t.Fatal("FAIL: redeemed install reported nothing changed")
+			}
+			if code != 0 {
+				t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+			}
+			line := oneLine(t, stdout, "Erfolg:")
+			if strings.Contains(line, "nichts geändert") {
+				t.Fatal("FAIL: redeemed install reported nothing changed")
+			}
+			assertRedeemRequest(t, cap, installCode)
+			if h.runArgs("rm") == nil || h.runArgs("run") == nil {
+				t.Fatal("FAIL: same-port yes left the old container")
+			}
+			assertEnvFile(t, h.envFile, installTokenA)
+		})
 	})
+}
+
+func TestInstallCodePullFailureAfterRedeem(t *testing.T) {
+	for _, lang := range []string{"de", "en"} {
+		t.Run(lang, func(t *testing.T) {
+			h := newInstallHost(t)
+			rawURL, ca, cap := newRedeemServer(t, "200")
+			code, stdout, stderr := h.run("sh", "", "", []string{"--yes", "--lang", lang, "--install-code", installCode}, redeemEnv(rawURL, ca, "STUB_PULL_FAIL=1"), false)
+			h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+			if code == 0 {
+				t.Fatalf("FAIL: pull failure exited 0: %s", stdout)
+			}
+			prefix := "Fehler:"
+			used := "Code ist verbraucht, bitte im Portal einen neuen Code holen."
+			unchanged := "nichts geändert"
+			if lang == "en" {
+				prefix = "Error:"
+				used = "The code has been used. Get a new code in the portal."
+				unchanged = "nothing was changed"
+			}
+			line := oneLine(t, stdout, prefix)
+			if !strings.Contains(line, used) {
+				t.Fatalf("FAIL: pull failure after redeem did not say the code is used: %s", line)
+			}
+			if strings.Contains(strings.ToLower(line), unchanged) {
+				t.Fatalf("FAIL: pull failure after redeem reported nothing changed: %s", line)
+			}
+			assertRedeemRequest(t, cap, installCode)
+			if h.runArgs("pull") == nil {
+				t.Fatal("FAIL: pull was not attempted")
+			}
+			if h.runArgs("run") != nil {
+				t.Fatal("FAIL: container was started after a pull failure")
+			}
+		})
+	}
+}
+
+func TestInstallCodeRunFailureAfterRedeem(t *testing.T) {
+	for _, lang := range []string{"de", "en"} {
+		t.Run(lang, func(t *testing.T) {
+			h := newInstallHost(t)
+			rawURL, ca, cap := newRedeemServer(t, "200")
+			code, stdout, stderr := h.run("sh", "", "", []string{"--yes", "--lang", lang, "--install-code", installCode}, redeemEnv(rawURL, ca, "STUB_RUN_FAIL=1"), false)
+			h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+			prefix := "Fehler:"
+			used := "Code ist verbraucht, bitte im Portal einen neuen Code holen."
+			unchanged := "nichts geändert"
+			if lang == "en" {
+				prefix = "Error:"
+				used = "The code has been used. Get a new code in the portal."
+				unchanged = "nothing was changed"
+			}
+			if strings.Contains(strings.ToLower(stdout), unchanged) {
+				t.Fatalf("FAIL: run failure after redeem reported nothing changed: %s", stdout)
+			}
+			if code == 0 {
+				t.Fatalf("FAIL: run failure exited 0: %s", stdout)
+			}
+			line := oneLine(t, stdout, prefix)
+			if !strings.Contains(line, used) {
+				t.Fatalf("FAIL: run failure after redeem did not say the code is used: %s", line)
+			}
+			assertRedeemRequest(t, cap, installCode)
+			if h.runArgs("run") == nil {
+				t.Fatal("FAIL: docker run was not attempted")
+			}
+		})
+	}
 }
 
 func TestInstallCodeScriptPinsHTTPS(t *testing.T) {

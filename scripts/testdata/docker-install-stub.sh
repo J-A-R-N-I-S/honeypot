@@ -24,6 +24,9 @@ fi
 
 case "$cmd" in
     info|version|pull)
+        if [ "$cmd" = pull ] && [ "${STUB_PULL_FAIL:-0}" = 1 ]; then
+            exit 1
+        fi
         exit 0
         ;;
     volume)
