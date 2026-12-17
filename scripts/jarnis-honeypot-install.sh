@@ -33,6 +33,8 @@ YES=0
 REPLACE=0
 VPS=0
 NO_DOCKER_INSTALL=0
+REPLACE_CONFIRMED=0
+CODE_SPENT=0
 TOKEN=
 TOKEN_FILE=
 INSTALL_CODE=
@@ -71,8 +73,36 @@ cleanup() {
 trap cleanup EXIT
 
 result() {
-    printf '%s\n' "$2"
-    exit "$1"
+    _status=$1
+    _text=$2
+    if [ "$_status" != 0 ] && [ "$CODE_SPENT" = 1 ]; then
+        _text=$(msg_with_used_code "$_text")
+    fi
+    printf '%s\n' "$_text"
+    exit "$_status"
+}
+
+msg_code_used() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Code ist verbraucht, bitte im Portal einen neuen Code holen.'
+    else
+        printf '%s' 'The code has been used. Get a new code in the portal.'
+    fi
+}
+
+# After a successful redeem the code cannot be used again. A later failure
+# says so, and it never claims that nothing changed.
+msg_with_used_code() {
+    _base=$1
+    case "$_base" in
+        *'nichts geändert'*)
+            _base='Fehler: Der Lauf ist nach dem Einlösen fehlgeschlagen.'
+            ;;
+        *'Nothing was changed'*|*'nothing was changed'*)
+            _base='Error: The run failed after the code was redeemed.'
+            ;;
+    esac
+    printf '%s %s' "$_base" "$(msg_code_used)"
 }
 
 pick_lang() {
@@ -111,7 +141,11 @@ Optionen:
   --install-code CODE        einmaliger Code aus dem Portal (hpi_…).
                              Wird per HTTPS bei jarnis.io gegen den
                              Token getauscht. Der Code geht an curl
-                             nur über die Standardeingabe.
+                             nur über die Standardeingabe. Gibt es
+                             bereits einen Container, kommt die
+                             Rückfrage vor dem Tausch, auch bei
+                             gleichen Ports. Ein
+                             Nein verbraucht den Code nicht.
   --no-docker-install        Docker nicht automatisch installieren
                              (Rückfrage, oder Abbruch mit --yes)
   --token-file DATEI         Token aus der ersten Zeile einer Datei
@@ -160,7 +194,11 @@ Options:
   --install-code CODE        one-time code from the portal (hpi_…).
                              Redeemed over HTTPS at jarnis.io for the
                              token. The code is passed to curl only on
-                             standard input.
+                             standard input. If a container already
+                             exists, the question comes before the
+                             redeem, including when the ports match.
+                             Declining does not use
+                             the code.
   --no-docker-install        do not install Docker automatically
                              (ask, or stop when --yes is set)
   --token-file FILE          token from the first line of a file
@@ -1145,6 +1183,7 @@ redeem_install_code() {
     rm -f "$REDEEM_BODY"
     REDEEM_BODY=
     unset _payload _http _err || true
+    CODE_SPENT=1
 }
 
 remember_ours() {
@@ -1408,9 +1447,7 @@ validate_ports "$PORTS"
 remember_ours
 maybe_reprompt_busy_defaults
 
-if [ -n "$INSTALL_CODE" ]; then
-    redeem_install_code
-elif [ -z "$TOKEN" ]; then
+if [ -z "$INSTALL_CODE" ] && [ -z "$TOKEN" ]; then
     if [ "$YES" = 1 ] || ! open_tty; then
         result 1 "$(msg_missing_token)"
     fi
@@ -1419,15 +1456,35 @@ elif [ -z "$TOKEN" ]; then
     TOKEN=$SECRET
     unset SECRET || true
 fi
+
+if docker inspect --format '{{.State.Running}}' "$NAME" >/dev/null 2>&1; then
+    EXISTED=1
+fi
+
+# The portal rotates the token when a code is redeemed, so an existing
+# container is always stale — matching ports included. Ask before the
+# redeem. Declining, or --yes without --replace, leaves the code unused.
+# A yes always recreates the container; the old token is no longer valid.
+if [ "$EXISTED" = 1 ] && [ -n "$INSTALL_CODE" ] && [ "$REPLACE" != 1 ]; then
+    if [ "$YES" = 1 ] || ! open_tty; then
+        result 1 "$(msg_divergent)"
+    fi
+    prompt "$(msg_divergent_offer)"
+    read_line
+    if ! is_yes "$REPLY"; then
+        result 1 "$(msg_divergent)"
+    fi
+    REPLACE_CONFIRMED=1
+fi
+
+if [ -n "$INSTALL_CODE" ]; then
+    redeem_install_code
+fi
 if [ -z "$TOKEN" ]; then
     result 1 "$(msg_missing_token)"
 fi
 if ! valid_token "$TOKEN"; then
     result 1 "$(msg_bad_token)"
-fi
-
-if docker inspect --format '{{.State.Running}}' "$NAME" >/dev/null 2>&1; then
-    EXISTED=1
 fi
 
 if [ "$EXISTED" = 1 ]; then
@@ -1438,7 +1495,9 @@ if [ "$EXISTED" = 1 ]; then
     CUR=$(current_token)
     _run=$(docker inspect --format '{{.State.Running}}' "$NAME" 2>/dev/null || printf '%s' missing)
     _run=$(printf '%s' "$_run" | tr -d '[:space:]')
-    if [ "$_have" = "$_want" ] && [ "$CUR" = "$TOKEN" ]; then
+    # A redeemed code always yields a new token. Do not keep the old
+    # container, even when the returned token string happens to match.
+    if [ -z "$INSTALL_CODE" ] && [ "$_have" = "$_want" ] && [ "$CUR" = "$TOKEN" ]; then
         if [ "$_run" != true ]; then
             result 1 "$(msg_not_running)"
         fi
@@ -1446,7 +1505,7 @@ if [ "$EXISTED" = 1 ]; then
     fi
     # --yes accepts defaults; it does not allow replacing an existing
     # sensor. That needs an explicit --replace or a yes on the prompt.
-    if [ "$REPLACE" != 1 ]; then
+    if [ "$REPLACE" != 1 ] && [ "$REPLACE_CONFIRMED" != 1 ]; then
         if [ "$YES" = 1 ] || ! open_tty; then
             result 1 "$(msg_divergent)"
         fi
