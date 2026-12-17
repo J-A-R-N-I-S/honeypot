@@ -1577,7 +1577,7 @@ func TestInstallHelpMentionsInstallCodeAndNoDockerInstall(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("code=%d stderr=%s", code, stderr)
 	}
-	for _, part := range []string{"--install-code", "--no-docker-install", "Standardeingabe", "Prozessliste"} {
+	for _, part := range []string{"--install-code", "--no-docker-install", "Standardeingabe", "Prozessliste", "Nein verbraucht den Code nicht"} {
 		if !strings.Contains(stdout, part) {
 			t.Fatalf("FAIL: german help missing %s", part)
 		}
@@ -1586,7 +1586,7 @@ func TestInstallHelpMentionsInstallCodeAndNoDockerInstall(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("code=%d stderr=%s", code, stderr)
 	}
-	for _, part := range []string{"--install-code", "--no-docker-install", "standard input", "process list"} {
+	for _, part := range []string{"--install-code", "--no-docker-install", "standard input", "process list", "Declining does not use"} {
 		if !strings.Contains(stdout, part) {
 			t.Fatalf("FAIL: english help missing %s", part)
 		}
@@ -1852,6 +1852,102 @@ func TestInstallCodeURLOverrideIsLoopbackOnly(t *testing.T) {
 		}
 		if h.curlLog() != "" {
 			t.Fatal("FAIL: loopback URL without a CA file was requested")
+		}
+	})
+}
+
+func TestInstallCodeRedeemWaitsForReplaceAnswer(t *testing.T) {
+	installFirst := func(t *testing.T) *installHost {
+		t.Helper()
+		h := newInstallHost(t)
+		code, stdout, stderr := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, nil, false)
+		if code != 0 {
+			t.Fatalf("first install code=%d\n%s\n%s", code, stdout, stderr)
+		}
+		h.resetCalls()
+		return h
+	}
+	t.Run("decline", func(t *testing.T) {
+		h := installFirst(t)
+		rawURL, ca, cap := newRedeemServer(t, "200")
+		before, err := os.ReadFile(h.envFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr := h.run("sh", "", "n\n", []string{"--lang", "de", "--ports", installChangedPorts, "--install-code", installCode}, redeemEnv(rawURL, ca), false)
+		h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+		if code == 0 {
+			t.Fatalf("FAIL: declined replace succeeded: %s", stdout)
+		}
+		line := oneLine(t, stdout, "Fehler:")
+		if !strings.Contains(line, "--replace") {
+			t.Fatalf("line=%s", line)
+		}
+		if cap.hit != 0 || h.curlLog() != "" {
+			t.Fatal("FAIL: install code was redeemed before the replace answer")
+		}
+		h.assertNoContainer()
+		after, err := os.ReadFile(h.envFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatal("env file changed")
+		}
+	})
+	t.Run("yes-without-replace", func(t *testing.T) {
+		h := installFirst(t)
+		rawURL, ca, cap := newRedeemServer(t, "200")
+		code, stdout, stderr := h.run("sh", "", "", []string{"--yes", "--lang", "de", "--ports", installChangedPorts, "--install-code", installCode}, redeemEnv(rawURL, ca), false)
+		h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+		if code == 0 {
+			t.Fatalf("FAIL: --yes replaced without --replace: %s", stdout)
+		}
+		line := oneLine(t, stdout, "Fehler:")
+		if !strings.Contains(line, "--replace") {
+			t.Fatalf("line=%s", line)
+		}
+		if strings.Contains(stderr, "?") {
+			t.Fatalf("non-interactive run asked a question: %s", stderr)
+		}
+		if cap.hit != 0 || h.curlLog() != "" {
+			t.Fatal("FAIL: install code was redeemed without a replace confirmation")
+		}
+		h.assertNoContainer()
+	})
+	t.Run("confirm", func(t *testing.T) {
+		h := installFirst(t)
+		rawURL, ca, cap := newRedeemServer(t, "200")
+		code, stdout, stderr := h.run("sh", "", "j\n", []string{"--lang", "de", "--ports", installChangedPorts, "--install-code", installCode}, redeemEnv(rawURL, ca), false)
+		h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+		if code != 0 {
+			t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+		}
+		oneLine(t, stdout, "Erfolg:")
+		assertRedeemRequest(t, cap, installCode)
+		if h.runArgs("rm") == nil || h.runArgs("run") == nil {
+			t.Fatal("confirmed replace did not recreate")
+		}
+		if !h.published()["2222:22"] {
+			t.Fatal("new ports were not published")
+		}
+		assertEnvFile(t, h.envFile, installTokenA)
+	})
+	t.Run("same-ports", func(t *testing.T) {
+		h := installFirst(t)
+		rawURL, ca, cap := newRedeemServer(t, "200")
+		code, stdout, stderr := h.run("sh", "", "", []string{"--lang", "de", "--install-code", installCode}, redeemEnv(rawURL, ca), false)
+		h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+		if code != 0 {
+			t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+		}
+		line := oneLine(t, stdout, "Erfolg:")
+		if !strings.Contains(line, "nichts geändert") {
+			t.Fatalf("line=%s", line)
+		}
+		assertRedeemRequest(t, cap, installCode)
+		if h.runArgs("run") != nil || h.runArgs("rm") != nil {
+			t.Fatal("unchanged install recreated the container")
 		}
 	})
 }

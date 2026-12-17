@@ -33,6 +33,7 @@ YES=0
 REPLACE=0
 VPS=0
 NO_DOCKER_INSTALL=0
+REPLACE_CONFIRMED=0
 TOKEN=
 TOKEN_FILE=
 INSTALL_CODE=
@@ -111,7 +112,10 @@ Optionen:
   --install-code CODE        einmaliger Code aus dem Portal (hpi_…).
                              Wird per HTTPS bei jarnis.io gegen den
                              Token getauscht. Der Code geht an curl
-                             nur über die Standardeingabe.
+                             nur über die Standardeingabe. Weicht ein
+                             bestehender Container in den Ports ab,
+                             kommt die Rückfrage vor dem Tausch. Ein
+                             Nein verbraucht den Code nicht.
   --no-docker-install        Docker nicht automatisch installieren
                              (Rückfrage, oder Abbruch mit --yes)
   --token-file DATEI         Token aus der ersten Zeile einer Datei
@@ -160,7 +164,10 @@ Options:
   --install-code CODE        one-time code from the portal (hpi_…).
                              Redeemed over HTTPS at jarnis.io for the
                              token. The code is passed to curl only on
-                             standard input.
+                             standard input. If an existing container
+                             uses different ports, the question comes
+                             before the redeem. Declining does not use
+                             the code.
   --no-docker-install        do not install Docker automatically
                              (ask, or stop when --yes is set)
   --token-file FILE          token from the first line of a file
@@ -1408,9 +1415,7 @@ validate_ports "$PORTS"
 remember_ours
 maybe_reprompt_busy_defaults
 
-if [ -n "$INSTALL_CODE" ]; then
-    redeem_install_code
-elif [ -z "$TOKEN" ]; then
+if [ -z "$INSTALL_CODE" ] && [ -z "$TOKEN" ]; then
     if [ "$YES" = 1 ] || ! open_tty; then
         result 1 "$(msg_missing_token)"
     fi
@@ -1419,15 +1424,41 @@ elif [ -z "$TOKEN" ]; then
     TOKEN=$SECRET
     unset SECRET || true
 fi
+
+if docker inspect --format '{{.State.Running}}' "$NAME" >/dev/null 2>&1; then
+    EXISTED=1
+fi
+
+# A one-time code is redeemed only after a replace question that can be
+# answered from the ports alone. Declining, or --yes without --replace,
+# leaves the code unused. Matching ports still need the redeemed token
+# before the script can tell that the installation is unchanged.
+if [ "$EXISTED" = 1 ] && [ -n "$INSTALL_CODE" ] && [ "$REPLACE" != 1 ]; then
+    _dump=$(docker inspect --format "$PORT_FMT" "$NAME" 2>/dev/null || true)
+    _have=$(printf '%s\n' "$_dump" | canon)
+    # shellcheck disable=SC2086
+    _want=$(printf '%s\n' $PORTS | canon)
+    if [ "$_have" != "$_want" ]; then
+        if [ "$YES" = 1 ] || ! open_tty; then
+            result 1 "$(msg_divergent)"
+        fi
+        prompt "$(msg_divergent_offer)"
+        read_line
+        if ! is_yes "$REPLY"; then
+            result 1 "$(msg_divergent)"
+        fi
+        REPLACE_CONFIRMED=1
+    fi
+fi
+
+if [ -n "$INSTALL_CODE" ]; then
+    redeem_install_code
+fi
 if [ -z "$TOKEN" ]; then
     result 1 "$(msg_missing_token)"
 fi
 if ! valid_token "$TOKEN"; then
     result 1 "$(msg_bad_token)"
-fi
-
-if docker inspect --format '{{.State.Running}}' "$NAME" >/dev/null 2>&1; then
-    EXISTED=1
 fi
 
 if [ "$EXISTED" = 1 ]; then
@@ -1446,7 +1477,7 @@ if [ "$EXISTED" = 1 ]; then
     fi
     # --yes accepts defaults; it does not allow replacing an existing
     # sensor. That needs an explicit --replace or a yes on the prompt.
-    if [ "$REPLACE" != 1 ]; then
+    if [ "$REPLACE" != 1 ] && [ "$REPLACE_CONFIRMED" != 1 ]; then
         if [ "$YES" = 1 ] || ! open_tty; then
             result 1 "$(msg_divergent)"
         fi
