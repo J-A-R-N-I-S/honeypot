@@ -49,9 +49,11 @@ sha256sum -c SHA256SUMS
 sh jarnis-honeypot-install.sh
 ```
 
-From a clone, `sh scripts/jarnis-honeypot-install.sh` is the same script. It asks whether the default published ports (9022:22, 9023:23, 9080:8080, 9443:8443, 9025:25, 9587:587, 9465:465, 9143:143, 9993:993, 9110:110, 9995:995) are right. Answer `v` for the VPS set instead: 22:22, 23:23 and 80:8080, with the other eight ports unchanged. The same choice is `--vps`. Port 22 collides with sshd. Move sshd first (change the port in `sshd_config`, open the firewall for the new port, reload sshd, test the new connection, and only then close the old one). If port 22 is already in use, the installer stops and starts nothing. It never changes sshd, `sshd_config`, or the firewall.
+From a clone, `sh scripts/jarnis-honeypot-install.sh` is the same script. With no `--ports` and no `--vps` it publishes the standard ports without asking: 9022:22, 9023:23, 9080:8080, 9443:8443, 9025:25, 9587:587, 9465:465, 9143:143, 9993:993, 9110:110, 9995:995. `--vps` selects 22:22, 23:23 and 80:8080 instead of 9022, 9023 and 9080; the other eight ports stay. Port 22 collides with sshd. Move sshd first (change the port in `sshd_config`, open the firewall for the new port, reload sshd, test the new connection, and only then close the old one). If port 22 is already in use, the installer stops and starts nothing. If the standard ports are in use, it prints them and, on a terminal, asks for the VPS set or a new list; without a terminal it stops and lists the busy ports. It never changes sshd, `sshd_config`, or the firewall.
 
-The `hpt_…` token is read with echo off. If `stty -echo` fails, the script stops and does not read the token visibly. German (Sie) or English follows `LANG` / `LC_ALL`, or `--lang de|en`. Prompts come from `/dev/tty`, so a piped download still works.
+If Docker is missing, the installer runs the official script from `https://get.docker.com` without asking, and says so in one line. `--no-docker-install` restores the previous question, or a stop when there is no terminal or `--yes` is set. A failed install stops with an error and does not start a container.
+
+The `hpt_…` token is read with echo off. If `stty -echo` fails, the script stops and does not read the token visibly. German (Sie) or English follows `LANG` / `LC_ALL`, or `--lang de|en`. Prompts come from `/dev/tty`, so a piped download still works. `--install-code` takes a one-time portal code (`hpi_…`) instead of that prompt. The script redeems it with HTTPS `POST` `https://jarnis.io/api/honeypots/install-code.php` and then treats the returned token like one that was typed. The code is sent to curl on standard input, not as a curl argument. Do not combine `--install-code` with `HONEYPOT_TOKEN` or `--token-file`.
 
 Non-interactive (the token stays in the environment, not on the command line):
 
@@ -59,7 +61,7 @@ Non-interactive (the token stays in the environment, not on the command line):
 sh jarnis-honeypot-install.sh --yes
 ```
 
-Set `HONEYPOT_TOKEN` in the environment before that command, or pass `--token-file` with a file that holds the token on its first line. `--token` is rejected: a value there would be visible in the process list, and the error does not repeat it. Docker receives the token only through `--env-file` (`/root/jarnis-honeypot.env`, mode 600). A second run with the same token and ports does not recreate the container and does not delete the volume `jarnis-honeypot-state`. Different ports or a different token need a confirmation or `--replace`. Without a terminal and without flags it stops and tells you to use the non-interactive mode.
+Set `HONEYPOT_TOKEN` in the environment before that command, pass `--token-file` with a file that holds the token on its first line, or pass `--install-code`. `--token` is rejected: a value there would be visible in the process list, and the error does not repeat it. Docker receives the token only through `--env-file` (`/root/jarnis-honeypot.env`, mode 600). A second run with the same token and ports does not recreate the container and does not delete the volume `jarnis-honeypot-state`. Different ports or a different token need a confirmation or `--replace`. Without a terminal and without a token it stops. Run it as root; if you are not root, the script stops and tells you to start it with sudo.
 
 ### Docker (Hub)
 

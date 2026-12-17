@@ -32,9 +32,12 @@ LANG_CODE=en
 YES=0
 REPLACE=0
 VPS=0
+NO_DOCKER_INSTALL=0
 TOKEN=
 TOKEN_FILE=
+INSTALL_CODE=
 PORTS_ARG=
+PORTS_MODE=default
 IMAGE=jarnis/honeypot:latest
 CONNECT_TIMEOUT=${CONNECT_TIMEOUT:-60}
 ENV_FILE=${ENV_FILE:-/root/jarnis-honeypot.env}
@@ -43,6 +46,10 @@ VOLUME=jarnis-honeypot-state
 STATE_DIR=/var/lib/jarnis-honeypot
 TTY_OPENED=0
 ENV_TMP=
+REDEEM_BODY=
+REDEEM_URL=
+REDEEM_CA=
+REDEEM_MAX=30
 EXISTED=0
 CREATED=0
 BUSY_CSV=
@@ -56,6 +63,9 @@ ENV_FMT='{{range .Config.Env}}{{println .}}{{end}}'
 cleanup() {
     if [ -n "${ENV_TMP:-}" ]; then
         rm -f "$ENV_TMP"
+    fi
+    if [ -n "${REDEEM_BODY:-}" ]; then
+        rm -f "$REDEEM_BODY"
     fi
 }
 trap cleanup EXIT
@@ -85,18 +95,25 @@ usage() {
         cat <<'EOF'
 Aufruf: jarnis-honeypot-install.sh [Optionen]
 
-Installiert den JARNIS-Honeypot (Image jarnis/honeypot auf Docker Hub),
-fragt die Ports ab und verbindet den Sensor mit Ihrem hpt_-Token.
+Installiert den JARNIS-Honeypot (Image jarnis/honeypot auf Docker Hub)
+auf den Standard-Ports und verbindet den Sensor mit Ihrem hpt_-Token.
 Am Ende steht genau eine Zeile: Erfolg oder Fehler.
 
 Optionen:
   -h, --help                 diese Hilfe (keine Änderung)
-  --yes, -y                  Standard-Ports, keine Rückfragen
+  --yes, -y                  keine Rückfragen (Standard-Ports; belegte
+                             Ports brechen ab)
   --vps                      Host-Ports 22, 23 und 80 statt 9022, 9023
                              und 9080. Die übrigen Ports bleiben.
                              Port 22 kollidiert mit sshd.
   --ports LISTE              Host:Container, Komma oder Leerzeichen
                              (alle elf Container-Ports genau einmal)
+  --install-code CODE        einmaliger Code aus dem Portal (hpi_…).
+                             Wird per HTTPS bei jarnis.io gegen den
+                             Token getauscht. Der Code geht an curl
+                             nur über die Standardeingabe.
+  --no-docker-install        Docker nicht automatisch installieren
+                             (Rückfrage, oder Abbruch mit --yes)
   --token-file DATEI         Token aus der ersten Zeile einer Datei
   --replace                  bestehenden Container ersetzen, wenn Ports
                              oder Token abweichen (Volume bleibt)
@@ -105,13 +122,16 @@ Optionen:
   --image NAME               nur jarnis/honeypot auf Docker Hub
 
 Die Option --token wird abgelehnt, weil der Wert in der Prozessliste
-stünde. Übergeben Sie den Token über HONEYPOT_TOKEN, --token-file oder
-die verdeckte Eingabe. Der Token geht an Docker ausschließlich über
+stünde. Übergeben Sie den Token über HONEYPOT_TOKEN, --token-file,
+--install-code oder die verdeckte Eingabe. --install-code schließt
+ein Token aus. Der Token geht an Docker ausschließlich über
 --env-file (/root/jarnis-honeypot.env, Modus 600).
 Eingaben kommen von /dev/tty, damit curl … | sh funktioniert.
 Schlägt die verdeckte Eingabe fehl, wird der Token nicht sichtbar
 gelesen.
-Ohne Terminal und ohne Flags bricht das Skript ab.
+Ohne Terminal und ohne Token bricht das Skript ab. Die Standard-Ports
+werden ohne Frage verwendet. Sind sie belegt, zeigt ein Terminal die
+Liste und fragt nach VPS-Ports oder einer neuen Liste.
 --vps belegt Port 22. sshd vorher auf einen anderen Port verlegen:
 Port in sshd_config ändern, die Firewall für den neuen Port freigeben,
 sshd neu laden, die neue Verbindung testen und erst dann die alte
@@ -125,18 +145,24 @@ EOF
         cat <<'EOF'
 Usage: jarnis-honeypot-install.sh [options]
 
-Install the JARNIS honeypot (Docker Hub image jarnis/honeypot), confirm
-the published ports, and connect the sensor with your hpt_ token.
+Install the JARNIS honeypot (Docker Hub image jarnis/honeypot) on the
+default ports and connect the sensor with your hpt_ token.
 The script ends with exactly one line: success or failure.
 
 Options:
   -h, --help                 show this help (no changes)
-  --yes, -y                  default ports, no questions
+  --yes, -y                  no questions (default ports; busy ports stop)
   --vps                      host ports 22, 23 and 80 instead of 9022,
                              9023 and 9080. The other ports stay.
                              Port 22 collides with sshd.
   --ports LIST               host:container pairs, commas or spaces
                              (each of the eleven container ports once)
+  --install-code CODE        one-time code from the portal (hpi_…).
+                             Redeemed over HTTPS at jarnis.io for the
+                             token. The code is passed to curl only on
+                             standard input.
+  --no-docker-install        do not install Docker automatically
+                             (ask, or stop when --yes is set)
   --token-file FILE          token from the first line of a file
   --replace                  recreate the container when ports or token
                              differ (the volume is kept)
@@ -145,12 +171,15 @@ Options:
   --image NAME               Docker Hub jarnis/honeypot only
 
 The option --token is rejected because the value would be visible in
-the process list. Pass the token with HONEYPOT_TOKEN, --token-file, or
-the hidden prompt. Docker receives the token only via --env-file
+the process list. Pass the token with HONEYPOT_TOKEN, --token-file,
+--install-code, or the hidden prompt. --install-code excludes a token.
+Docker receives the token only via --env-file
 (/root/jarnis-honeypot.env, mode 600).
 Prompts are read from /dev/tty so curl … | sh works.
 If the hidden prompt cannot turn echo off, the token is not read visibly.
-With no terminal and no flags the script stops.
+With no terminal and no token the script stops. Default ports are used
+without a question. If they are busy, a terminal shows the list and
+asks for the VPS ports or a new list.
 --vps publishes port 22. Move sshd to another port first: change the
 port in sshd_config, open the firewall for the new port, reload sshd,
 test the new connection, and only then close the old one. This script
@@ -189,9 +218,9 @@ msg_notty() {
 
 msg_root() {
     if [ "$LANG_CODE" = de ]; then
-        printf '%s' 'Fehler: Bitte führen Sie das Skript als root aus. Es wurde nichts geändert.'
+        printf '%s' 'Fehler: Bitte führen Sie das Skript als root aus, zum Beispiel mit sudo. Es wurde nichts geändert.'
     else
-        printf '%s' 'Error: Please run the installer as root. Nothing was changed.'
+        printf '%s' 'Error: Please run the installer as root, for example with sudo. Nothing was changed.'
     fi
 }
 
@@ -227,6 +256,14 @@ msg_docker_offer() {
     fi
 }
 
+msg_docker_auto() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Docker ist nicht installiert. Das offizielle Installationsskript von https://get.docker.com wird jetzt ausgeführt.'
+    else
+        printf '%s' 'Docker is not installed. Running the official install script from https://get.docker.com now.'
+    fi
+}
+
 msg_docker_install_failed() {
     if [ "$LANG_CODE" = de ]; then
         printf '%s' 'Fehler: Docker konnte nicht installiert werden. Bitte installieren Sie Docker von Hand und starten Sie das Skript erneut.'
@@ -256,14 +293,6 @@ msg_docker_down() {
         printf '%s' 'Fehler: Docker antwortet nicht. Bitte starten Sie den Docker-Dienst und führen Sie das Skript erneut aus.'
     else
         printf '%s' 'Error: Docker is not responding. Start the Docker service and run the installer again.'
-    fi
-}
-
-msg_ports_offer() {
-    if [ "$LANG_CODE" = de ]; then
-        printf 'Standard-Ports (Host:Container): %s. Passen diese Ports? [S]tandard, [V]PS (22, 23 und 80 statt 9022, 9023 und 9080; Port 22 kollidiert mit sshd) oder [n]eue Liste.' "$DEFAULT_PORTS"
-    else
-        printf 'Default ports (host:container): %s. Are these ports correct? [S]tandard, [V]PS (22, 23 and 80 instead of 9022, 9023 and 9080; port 22 collides with sshd) or [n]ew list.' "$DEFAULT_PORTS"
     fi
 }
 
@@ -355,11 +384,83 @@ msg_bad_token() {
     fi
 }
 
+msg_bad_install_code() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Fehler: Der Installationscode hat nicht das erwartete Format. Es wurde keine Verbindung aufgebaut und kein Container gestartet.'
+    else
+        printf '%s' 'Error: The install code does not have the expected format. No connection was made and no container was started.'
+    fi
+}
+
+msg_install_code_conflict() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Die Option --install-code und ein Token (HONEYPOT_TOKEN oder --token-file) schließen sich aus.'
+    else
+        printf '%s' 'The option --install-code and a token (HONEYPOT_TOKEN or --token-file) are mutually exclusive.'
+    fi
+}
+
+msg_invalid_code() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Fehler: Der Code ist ungültig, abgelaufen oder bereits benutzt. Bitte kopieren Sie im Portal einen neuen Befehl. Es wurde kein Container gestartet.'
+    else
+        printf '%s' 'Error: The code is invalid, expired, or already used. Copy a new command in the portal. No container was started.'
+    fi
+}
+
+msg_already_connected() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Fehler: Dieser Honeypot ist bereits verbunden. Es wurde kein Container gestartet.'
+    else
+        printf '%s' 'Error: This honeypot is already connected. No container was started.'
+    fi
+}
+
+msg_rate_limit() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Fehler: Zu viele Versuche. Bitte warten Sie und starten Sie das Skript später erneut. Es wurde kein Container gestartet.'
+    else
+        printf '%s' 'Error: Too many attempts. Wait and run the installer again later. No container was started.'
+    fi
+}
+
+msg_redeem_failed() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Fehler: Der Installationscode konnte nicht eingelöst werden. Bitte prüfen Sie die Verbindung zu jarnis.io und starten Sie das Skript erneut. Es wurde kein Container gestartet.'
+    else
+        printf '%s' 'Error: The install code could not be redeemed. Check the connection to jarnis.io and run the installer again. No container was started.'
+    fi
+}
+
+msg_bad_redeem_target() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Fehler: Die konfigurierte Code-Tausch-Adresse ist nicht zulässig. Es wurde keine Verbindung aufgebaut und kein Container gestartet.'
+    else
+        printf '%s' 'Error: The configured install-code address is not allowed. No connection was made and no container was started.'
+    fi
+}
+
+msg_no_curl_redeem() {
+    if [ "$LANG_CODE" = de ]; then
+        printf '%s' 'Fehler: curl fehlt, daher kann der Installationscode nicht eingelöst werden. Es wurde kein Container gestartet.'
+    else
+        printf '%s' 'Error: curl is missing, so the install code cannot be redeemed. No container was started.'
+    fi
+}
+
 msg_busy() {
     if [ "$LANG_CODE" = de ]; then
         printf 'Fehler: Diese Host-Ports sind belegt: %s. sshd und die Firewall wurden nicht verändert. Bitte wählen Sie andere Host-Ports.' "$1"
     else
         printf 'Error: These host ports are in use: %s. sshd and the firewall were not changed. Choose other host ports.' "$1"
+    fi
+}
+
+msg_busy_choose() {
+    if [ "$LANG_CODE" = de ]; then
+        printf 'Diese Host-Ports sind belegt: %s. sshd und die Firewall wurden nicht verändert. Bitte [V]PS-Ports wählen (22, 23 und 80 statt 9022, 9023 und 9080; Port 22 kollidiert mit sshd) oder eine [n]eue Liste eingeben.' "$1"
+    else
+        printf 'These host ports are in use: %s. sshd and the firewall were not changed. Choose [V]PS ports (22, 23 and 80 instead of 9022, 9023 and 9080; port 22 collides with sshd) or enter a [n]ew list.' "$1"
     fi
 }
 
@@ -539,13 +640,6 @@ is_yes() {
 is_vps() {
     case "$1" in
         v|V|vps|VPS|Vps) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-is_standard_ports() {
-    case "$1" in
-        s|S|standard|Standard|STANDARD) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -819,16 +913,20 @@ ensure_docker() {
     if command -v docker >/dev/null 2>&1; then
         return 0
     fi
-    if [ "$YES" = 1 ]; then
-        result 1 "$(msg_docker_missing)"
-    fi
-    if ! open_tty; then
-        result 1 "$(msg_docker_missing)"
-    fi
-    prompt "$(msg_docker_offer)"
-    read_line
-    if ! is_yes "$REPLY"; then
-        result 1 "$(msg_docker_declined)"
+    if [ "$NO_DOCKER_INSTALL" = 1 ]; then
+        if [ "$YES" = 1 ]; then
+            result 1 "$(msg_docker_missing)"
+        fi
+        if ! open_tty; then
+            result 1 "$(msg_docker_missing)"
+        fi
+        prompt "$(msg_docker_offer)"
+        read_line
+        if ! is_yes "$REPLY"; then
+            result 1 "$(msg_docker_declined)"
+        fi
+    else
+        prompt "$(msg_docker_auto)"
     fi
     install_docker
     if ! command -v docker >/dev/null 2>&1; then
@@ -846,6 +944,262 @@ current_token() {
             exit
         }
     '
+}
+
+valid_install_code() {
+    _c=$1
+    case "$_c" in
+        hpi_*) ;;
+        *) return 1 ;;
+    esac
+    _rest=${_c#hpi_}
+    case "$_rest" in
+        *[!A-Za-z0-9_-]*) return 1 ;;
+    esac
+    _len=${#_rest}
+    if [ "$_len" -lt 16 ] || [ "$_len" -gt 128 ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Production always uses https://jarnis.io with the system trust store.
+# JARNIS_INSTALL_CODE_URL is accepted only for https://127.0.0.1 or
+# https://localhost, same path, and only together with a regular CA file
+# (JARNIS_INSTALL_CODE_CA). Plain HTTP and any other host are refused, and
+# the override does not fall back to the public CA store. A customer shell
+# cannot point the code at a foreign host. The max-time override is ignored
+# unless that loopback URL is active.
+prepare_redeem_target() {
+    REDEEM_URL='https://jarnis.io/api/honeypots/install-code.php'
+    REDEEM_CA=
+    REDEEM_MAX=30
+    if [ -z "${JARNIS_INSTALL_CODE_URL:-}" ]; then
+        return 0
+    fi
+    _u=$JARNIS_INSTALL_CODE_URL
+    _port=
+    _path=
+    case "$_u" in
+        https://127.0.0.1:*)
+            _rest=${_u#https://127.0.0.1:}
+            _port=${_rest%%/*}
+            _path=${_rest#*/}
+            ;;
+        https://localhost:*)
+            _rest=${_u#https://localhost:}
+            _port=${_rest%%/*}
+            _path=${_rest#*/}
+            ;;
+        https://127.0.0.1/*)
+            _path=${_u#https://127.0.0.1/}
+            ;;
+        https://localhost/*)
+            _path=${_u#https://localhost/}
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    if [ "$_path" != "api/honeypots/install-code.php" ]; then
+        return 1
+    fi
+    if [ -n "$_port" ]; then
+        case "$_port" in
+            ''|*[!0-9]*|0*) return 1 ;;
+        esac
+        if [ "$_port" -gt 65535 ]; then
+            return 1
+        fi
+    fi
+    _ca=${JARNIS_INSTALL_CODE_CA:-}
+    if [ -z "$_ca" ] || [ -L "$_ca" ] || [ ! -f "$_ca" ] || [ ! -r "$_ca" ]; then
+        return 1
+    fi
+    REDEEM_URL=$_u
+    REDEEM_CA=$_ca
+    if [ -n "${JARNIS_INSTALL_CODE_MAX_TIME:-}" ]; then
+        case "$JARNIS_INSTALL_CODE_MAX_TIME" in
+            ''|*[!0-9]*|0*) ;;
+            *)
+                if [ "$JARNIS_INSTALL_CODE_MAX_TIME" -ge 1 ] && [ "$JARNIS_INSTALL_CODE_MAX_TIME" -le 30 ]; then
+                    REDEEM_MAX=$JARNIS_INSTALL_CODE_MAX_TIME
+                fi
+                ;;
+        esac
+    fi
+    return 0
+}
+
+json_string_field() {
+    _file=$1
+    _field=$2
+    awk -v field="$_field" '
+        {
+            s = s $0 "\n"
+        }
+        END {
+            key = "\"" field "\""
+            i = index(s, key)
+            if (i == 0) exit 1
+            rest = substr(s, i + length(key))
+            sub(/^[[:space:]]*:[[:space:]]*/, "", rest)
+            if (substr(rest, 1, 1) != "\"") exit 1
+            rest = substr(rest, 2)
+            out = ""
+            n = length(rest)
+            ok = 0
+            for (i = 1; i <= n; i++) {
+                c = substr(rest, i, 1)
+                if (c == "\"") { ok = 1; break }
+                if (c == "\\" || c == "\n" || c == "\r") exit 1
+                out = out c
+            }
+            if (ok != 1 || out == "") exit 1
+            printf "%s", out
+        }
+    ' "$_file"
+}
+
+# curl is invoked with --data-binary @-. The body is written by the printf
+# builtin (not an external argv) and piped in, so the code is not a curl
+# argument and does not appear in the process list.
+_redeem_curl() {
+    if [ -n "$REDEEM_CA" ]; then
+        curl \
+            --silent \
+            --show-error \
+            --proto '=https' \
+            --proto-redir '=https' \
+            --tlsv1.2 \
+            --http1.1 \
+            --retry 0 \
+            --connect-timeout 10 \
+            --max-time "$REDEEM_MAX" \
+            --request POST \
+            --header 'Content-Type: application/json' \
+            --data-binary @- \
+            --output "$REDEEM_BODY" \
+            --write-out '%{http_code}' \
+            --cacert "$REDEEM_CA" \
+            "$REDEEM_URL"
+    else
+        curl \
+            --silent \
+            --show-error \
+            --proto '=https' \
+            --proto-redir '=https' \
+            --tlsv1.2 \
+            --http1.1 \
+            --retry 0 \
+            --connect-timeout 10 \
+            --max-time "$REDEEM_MAX" \
+            --request POST \
+            --header 'Content-Type: application/json' \
+            --data-binary @- \
+            --output "$REDEEM_BODY" \
+            --write-out '%{http_code}' \
+            "$REDEEM_URL"
+    fi
+}
+
+redeem_install_code() {
+    if ! command -v curl >/dev/null 2>&1; then
+        result 1 "$(msg_no_curl_redeem)"
+    fi
+    if ! prepare_redeem_target; then
+        result 1 "$(msg_bad_redeem_target)"
+    fi
+    REDEEM_BODY=$(mktemp "${TMPDIR:-/tmp}/jarnis-redeem.XXXXXX") || result 1 "$(msg_redeem_failed)"
+    _payload=$(printf '{"code":"%s"}' "$INSTALL_CODE")
+    _http=$(printf '%s' "$_payload" | _redeem_curl || printf '%s' '000')
+    _http=$(printf '%s' "$_http" | tr -d '[:space:]')
+    case "$_http" in
+        200|404|409|429) ;;
+        *)
+            result 1 "$(msg_redeem_failed)"
+            ;;
+    esac
+    if [ "$_http" = 429 ]; then
+        result 1 "$(msg_rate_limit)"
+    fi
+    if [ "$_http" = 404 ]; then
+        _err=$(json_string_field "$REDEEM_BODY" error || true)
+        if [ "$_err" = invalid_code ]; then
+            result 1 "$(msg_invalid_code)"
+        fi
+        result 1 "$(msg_redeem_failed)"
+    fi
+    if [ "$_http" = 409 ]; then
+        _err=$(json_string_field "$REDEEM_BODY" error || true)
+        if [ "$_err" = already_connected ]; then
+            result 1 "$(msg_already_connected)"
+        fi
+        result 1 "$(msg_redeem_failed)"
+    fi
+    TOKEN=$(json_string_field "$REDEEM_BODY" apiToken || true)
+    if ! valid_token "$TOKEN"; then
+        TOKEN=
+        result 1 "$(msg_redeem_failed)"
+    fi
+    rm -f "$REDEEM_BODY"
+    REDEEM_BODY=
+    unset _payload _http _err || true
+}
+
+remember_ours() {
+    OURS=
+    if ! docker inspect --format '{{.State.Running}}' "$NAME" >/dev/null 2>&1; then
+        EXISTED=0
+        return 0
+    fi
+    EXISTED=1
+    _dump=$(docker inspect --format "$PORT_FMT" "$NAME" 2>/dev/null || true)
+    # shellcheck disable=SC2086
+    for _line in $_dump; do
+        _line=${_line%%/*}
+        OURS="$OURS ${_line%%:*}"
+    done
+}
+
+# Standard ports are used without a question. If they are busy, a terminal
+# may pick the VPS set or a new list once. --yes and a missing terminal keep
+# the old abort that lists the busy ports. Our own published ports are in
+# OURS and are not treated as busy.
+maybe_reprompt_busy_defaults() {
+    if [ "$PORTS_MODE" != default ] || [ "$YES" = 1 ]; then
+        return 0
+    fi
+    if ports_free; then
+        return 0
+    fi
+    if busy_is_port_22; then
+        result 1 "$(msg_port22)"
+    fi
+    if ! open_tty; then
+        result 1 "$(msg_busy "$BUSY_CSV")"
+    fi
+    prompt "$(msg_busy_choose "$BUSY_CSV")"
+    read_line
+    if is_vps "$REPLY"; then
+        prompt "$(msg_vps_warn)"
+        PORTS=$VPS_PORTS
+        PORTS_MODE=vps
+    elif is_no "$REPLY"; then
+        prompt "$(msg_ports_enter)"
+        read_line
+        PORTS=$(printf '%s' "$REPLY" | tr ',' ' ')
+        PORTS_MODE=list
+    else
+        result 1 "$(msg_bad_answer)"
+    fi
+    validate_ports "$PORTS"
+    if ! ports_free; then
+        if busy_is_port_22; then
+            result 1 "$(msg_port22)"
+        fi
+        result 1 "$(msg_busy "$BUSY_CSV")"
+    fi
 }
 
 # --- arguments --------------------------------------------------------------
@@ -890,6 +1244,24 @@ while [ $# -gt 0 ]; do
             fi
             PORTS_ARG=$2
             shift 2
+            ;;
+        --install-code)
+            if [ $# -lt 2 ] || [ -z "$2" ]; then
+                bi_usage "Die Option --install-code braucht einen Code." "Option --install-code needs a code."
+            fi
+            INSTALL_CODE=$2
+            shift 2
+            ;;
+        --install-code=*)
+            INSTALL_CODE=${1#--install-code=}
+            if [ -z "$INSTALL_CODE" ]; then
+                bi_usage "Die Option --install-code braucht einen Code." "Option --install-code needs a code."
+            fi
+            shift
+            ;;
+        --no-docker-install)
+            NO_DOCKER_INSTALL=1
+            shift
             ;;
         --token-file)
             if [ $# -lt 2 ] || [ -z "$2" ]; then
@@ -944,6 +1316,12 @@ if [ "$WANT_HELP" = 1 ]; then
     exit 0
 fi
 
+if [ -n "$INSTALL_CODE" ] && { [ -n "$TOKEN_FILE" ] || [ -n "${HONEYPOT_TOKEN:-}" ]; }; then
+    bi_usage "$(msg_install_code_conflict)" "$(msg_install_code_conflict)"
+fi
+if [ -n "$INSTALL_CODE" ] && ! valid_install_code "$INSTALL_CODE"; then
+    result 1 "$(msg_bad_install_code)"
+fi
 if [ -n "$TOKEN_FILE" ]; then
     load_token_file "$TOKEN_FILE"
 elif [ -z "$TOKEN" ] && [ -n "${HONEYPOT_TOKEN:-}" ]; then
@@ -978,14 +1356,11 @@ if [ "$VPS" = 1 ] && [ -n "$PORTS_ARG" ]; then
 fi
 
 HAS_ACTION=0
-if [ "$YES" = 1 ] || [ -n "$PORTS_ARG" ] || [ "$REPLACE" = 1 ] || [ "$VPS" = 1 ] || [ -n "$TOKEN_FILE" ]; then
+if [ "$YES" = 1 ] || [ -n "$PORTS_ARG" ] || [ "$REPLACE" = 1 ] || [ "$VPS" = 1 ] || [ -n "$TOKEN_FILE" ] || [ -n "$INSTALL_CODE" ]; then
     HAS_ACTION=1
 fi
 NEED_TTY=0
-if [ "$YES" != 1 ] && [ -z "$PORTS_ARG" ] && [ "$VPS" != 1 ]; then
-    NEED_TTY=1
-fi
-if [ -z "$TOKEN" ] && [ "$YES" != 1 ]; then
+if [ -z "$TOKEN" ] && [ -z "$INSTALL_CODE" ] && [ "$YES" != 1 ]; then
     NEED_TTY=1
 fi
 if [ "$NEED_TTY" = 1 ]; then
@@ -1020,30 +1395,22 @@ fi
 
 if [ -n "$PORTS_ARG" ]; then
     PORTS=$(printf '%s' "$PORTS_ARG" | tr ',' ' ')
+    PORTS_MODE=arg
 elif [ "$VPS" = 1 ]; then
     prompt "$(msg_vps_warn)"
     PORTS=$VPS_PORTS
-elif [ "$YES" = 1 ]; then
-    PORTS=$DEFAULT_PORTS
+    PORTS_MODE=vps
 else
-    prompt "$(msg_ports_offer)"
-    read_line
-    if is_vps "$REPLY"; then
-        prompt "$(msg_vps_warn)"
-        PORTS=$VPS_PORTS
-    elif is_yes "$REPLY" || is_standard_ports "$REPLY" || [ -z "$REPLY" ]; then
-        PORTS=$DEFAULT_PORTS
-    elif is_no "$REPLY"; then
-        prompt "$(msg_ports_enter)"
-        read_line
-        PORTS=$(printf '%s' "$REPLY" | tr ',' ' ')
-    else
-        result 1 "$(msg_bad_answer)"
-    fi
+    PORTS=$DEFAULT_PORTS
+    PORTS_MODE=default
 fi
 validate_ports "$PORTS"
+remember_ours
+maybe_reprompt_busy_defaults
 
-if [ -z "$TOKEN" ]; then
+if [ -n "$INSTALL_CODE" ]; then
+    redeem_install_code
+elif [ -z "$TOKEN" ]; then
     if [ "$YES" = 1 ] || ! open_tty; then
         result 1 "$(msg_missing_token)"
     fi
