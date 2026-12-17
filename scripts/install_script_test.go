@@ -3,12 +3,27 @@ package scripts
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -19,6 +34,9 @@ import (
 const (
 	installTokenA = "hpt_TEST0123456789abcdef0123456789abcdef"
 	installTokenB = "hpt_TESTOTHER0123456789abcdef0123456789ab"
+	// Backend issues hpi_ plus 32 lowercase hex. The script's local check is
+	// the wider ^hpi_[A-Za-z0-9_-]{16,128}$, which this value satisfies.
+	installCode = "hpi_0123456789abcdef0123456789abcdef"
 )
 
 const installDefaultPorts = "9022:22 9023:23 9080:8080 9443:8443 9025:25 9587:587 9465:465 9143:143 9993:993 9110:110 9995:995"
@@ -34,15 +52,19 @@ func init() {
 	if len(installTokenB) < 40 || !strings.HasPrefix(installTokenB, "hpt_") {
 		panic("installTokenB fixture")
 	}
+	if !regexp.MustCompile(`^hpi_[0-9a-f]{32}$`).MatchString(installCode) {
+		panic("installCode fixture")
+	}
 }
 
 type installHost struct {
-	t       *testing.T
-	state   string
-	bin     string
-	envFile string
-	script  string
-	docker  bool
+	t        *testing.T
+	state    string
+	bin      string
+	envFile  string
+	script   string
+	docker   bool
+	realCurl string
 }
 
 func newInstallHost(t *testing.T) *installHost {
@@ -85,12 +107,23 @@ func newInstallHostOpt(t *testing.T, withDocker bool) *installHost {
 		t.Skip("sh not available")
 	}
 	dir := t.TempDir()
+	realCurl, err := exec.LookPath("curl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(realCurl) {
+		realCurl, err = filepath.Abs(realCurl)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	h := &installHost{
-		t:       t,
-		state:   filepath.Join(dir, "state"),
-		bin:     filepath.Join(dir, "bin"),
-		envFile: filepath.Join(dir, "root", "jarnis-honeypot.env"),
-		docker:  withDocker,
+		t:        t,
+		state:    filepath.Join(dir, "state"),
+		bin:      filepath.Join(dir, "bin"),
+		envFile:  filepath.Join(dir, "root", "jarnis-honeypot.env"),
+		docker:   withDocker,
+		realCurl: realCurl,
 	}
 	for _, d := range []string{h.state, h.bin, filepath.Dir(h.envFile)} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -115,7 +148,13 @@ func newInstallHostOpt(t *testing.T, withDocker bool) *installHost {
 	writeExe(t, h.bin, "id", "#!/bin/sh\nprintf '%s\\n' \"${STUB_UID:-0}\"\n")
 	writeExe(t, h.bin, "uname", "#!/bin/sh\ncase \"${1:-}\" in\n  -s) printf '%s\\n' \"${STUB_OS:-Linux}\" ;;\n  -m) printf '%s\\n' \"${STUB_ARCH:-x86_64}\" ;;\n  *) printf '%s\\n' \"${STUB_OS:-Linux}\" ;;\nesac\n")
 	writeExe(t, h.bin, "ss", "#!/bin/sh\nIFS=', '\nfor p in ${STUB_BUSY_PORTS:-}; do\n  [ -n \"$p\" ] || continue\n  printf 'LISTEN 0 128 0.0.0.0:%s 0.0.0.0:*\\n' \"$p\"\ndone\nexit 0\n")
-	writeExe(t, h.bin, "curl", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${STUB_STATE:?}/curl.log\"\nif [ \"${STUB_ALLOW_DOCKER_INSTALL:-0}\" != 1 ]; then\n  printf '%s\\n' 'curl: blocked in test' >&2\n  exit 1\nfi\nout=\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) out=$2; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nif [ -z \"$out\" ]; then exit 1; fi\nprintf '%s\\n' '#!/bin/sh' 'exit 0' > \"$out\"\nexit 0\n")
+	curlStub, err := filepath.Abs("testdata/curl-install-stub.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(curlStub, filepath.Join(h.bin, "curl")); err != nil {
+		t.Fatal(err)
+	}
 	writeExe(t, h.bin, "stty", "#!/bin/sh\nif [ \"${STUB_STTY_FAIL:-0}\" = 1 ]; then\n  printf '%s\\n' 'stty: failed' >&2\n  exit 1\nfi\nexit 0\n")
 	writeExe(t, h.bin, "systemctl", "#!/bin/sh\nprintf '%s\\n' \"systemctl $*\" >> \"${STUB_STATE:?}/host-admin.log\"\nexit 99\n")
 	writeExe(t, h.bin, "sshd", "#!/bin/sh\nprintf '%s\\n' \"sshd $*\" >> \"${STUB_STATE:?}/host-admin.log\"\nexit 99\n")
@@ -172,21 +211,45 @@ func (h *installHost) invocations() [][]string {
 	return out
 }
 
+func (h *installHost) curlLog() string {
+	h.t.Helper()
+	b, err := os.ReadFile(filepath.Join(h.state, "curl.log"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ""
+		}
+		h.t.Fatal(err)
+	}
+	return string(b)
+}
+
 func (h *installHost) assertNoLeak(token, stdout, stderr string) {
 	h.t.Helper()
+	h.assertSecretsHidden(stdout, stderr, token)
+}
+
+func (h *installHost) assertSecretsHidden(stdout, stderr string, secrets ...string) {
+	h.t.Helper()
 	calls := h.calls()
+	curl := h.curlLog()
 	leaked := false
-	if token != "" && (strings.Contains(stdout, token) || strings.Contains(stderr, token) || strings.Contains(calls, token)) {
-		leaked = true
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		if strings.Contains(stdout, secret) || strings.Contains(stderr, secret) || strings.Contains(calls, secret) || strings.Contains(curl, secret) {
+			leaked = true
+		}
 	}
-	if strings.Contains(stdout, "HONEYPOT_TOKEN=") || strings.Contains(stderr, "HONEYPOT_TOKEN=") || strings.Contains(calls, "HONEYPOT_TOKEN=") {
+	blob := stdout + stderr + calls + curl
+	if strings.Contains(blob, "HONEYPOT_TOKEN=") {
 		leaked = true
 	}
 	if _, err := os.Stat(filepath.Join(h.state, "token-in-environ")); err == nil {
 		leaked = true
 	}
 	if leaked {
-		h.t.Fatalf("FAIL: token appeared in stdout, stderr, docker arguments, or the docker process environment (stdout %d bytes, stderr %d bytes, calls %d bytes)", len(stdout), len(stderr), len(calls))
+		h.t.Fatalf("FAIL: code or token appeared in stdout, stderr, docker arguments, curl arguments, or the docker process environment (stdout %d bytes, stderr %d bytes, calls %d bytes, curl %d bytes)", len(stdout), len(stderr), len(calls), len(curl))
 	}
 }
 
@@ -213,6 +276,7 @@ func (h *installHost) run(shell, token, tty string, args, extra []string, setsid
 		"CONNECT_TIMEOUT=1",
 		"HOME=" + h.state,
 		"TMPDIR=" + h.state,
+		"STUB_REAL_CURL=" + h.realCurl,
 	}
 	hasLang := false
 	for _, e := range extra {
@@ -244,7 +308,13 @@ func (h *installHost) run(shell, token, tty string, args, extra []string, setsid
 	err := cmd.Run()
 	out := stdout.String()
 	errOut := stderr.String()
-	h.assertNoLeak(token, out, errOut)
+	secrets := []string{token}
+	for _, a := range args {
+		if strings.Contains(a, "hpi_") || strings.Contains(a, "hpt_") {
+			secrets = append(secrets, a)
+		}
+	}
+	h.assertSecretsHidden(out, errOut, secrets...)
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		h.t.Fatalf("installer timed out (stdout %d bytes, stderr %d bytes)", len(out), len(errOut))
 	}
@@ -472,8 +542,8 @@ func TestInstallDefaultPortsConfirmed(t *testing.T) {
 			if !strings.Contains(line, "9022") || !strings.Contains(line, "9995") {
 				t.Fatalf("success line missing ports: %s", line)
 			}
-			if !strings.Contains(stderr, "Passen diese Ports") {
-				t.Fatalf("stderr=%s", stderr)
+			if strings.Contains(stderr, "Passen diese Ports") || strings.Contains(stderr, "Are these ports correct") {
+				t.Fatalf("FAIL: port question was asked without --ports or --vps: %s", stderr)
 			}
 			got := h.published()
 			for _, p := range strings.Fields(installDefaultPorts) {
@@ -496,8 +566,7 @@ func TestInstallDefaultPortsConfirmed(t *testing.T) {
 
 func TestInstallPortsChanged(t *testing.T) {
 	h := newInstallHost(t)
-	tty := "n\n" + strings.ReplaceAll(installChangedPorts, ",", " ") + "\n"
-	code, stdout, stderr := h.run("sh", installTokenA, tty, []string{"--lang", "de"}, nil, false)
+	code, stdout, stderr := h.run("sh", installTokenA, "", []string{"--lang", "de", "--ports", installChangedPorts}, nil, false)
 	if code != 0 {
 		t.Fatalf("code=%d\nstdout=%s\nstderr=%s", code, stdout, stderr)
 	}
@@ -509,8 +578,8 @@ func TestInstallPortsChanged(t *testing.T) {
 	if got["9022:22"] || got["9023:23"] {
 		t.Fatalf("default host ports still published: %v", got)
 	}
-	if !strings.Contains(stderr, "elf Zuordnungen") && !strings.Contains(stderr, "Passen diese Ports") {
-		t.Fatalf("stderr=%s", stderr)
+	if strings.Contains(stderr, "Passen diese Ports") || strings.Contains(stderr, "Are these ports correct") {
+		t.Fatalf("FAIL: --ports still asked the port question: %s", stderr)
 	}
 }
 
@@ -830,7 +899,7 @@ func TestInstallTokenFile(t *testing.T) {
 
 func TestInstallSttyFailureDoesNotReadToken(t *testing.T) {
 	h := newInstallHost(t)
-	tty := "j\n" + installTokenA + "\n"
+	tty := installTokenA + "\n"
 	code, stdout, stderr := h.run("sh", "", tty, []string{"--lang", "de"}, []string{"STUB_STTY_FAIL=1"}, false)
 	h.assertNoLeak(installTokenA, stdout, stderr)
 	if code == 0 {
@@ -871,14 +940,17 @@ func TestInstallVPSFlag(t *testing.T) {
 
 func TestInstallVPSDialog(t *testing.T) {
 	h := newInstallHost(t)
-	code, stdout, stderr := h.run("sh", installTokenA, "v\n", []string{"--lang", "de"}, nil, false)
+	code, stdout, stderr := h.run("sh", installTokenA, "v\n", []string{"--lang", "de"}, []string{"STUB_BUSY_PORTS=9022"}, false)
 	if code != 0 {
 		t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
 	}
 	oneLine(t, stdout, "Erfolg:")
 	h.assertVPSPorts()
-	if !strings.Contains(stderr, "sshd_config") || !strings.Contains(stderr, "[V]PS") {
-		t.Fatalf("FAIL: VPS dialog warning missing: %s", stderr)
+	if strings.Contains(stderr, "Passen diese Ports") {
+		t.Fatalf("FAIL: unconditional port question was asked: %s", stderr)
+	}
+	if !strings.Contains(stderr, "9022") || !strings.Contains(stderr, "sshd_config") || !strings.Contains(stderr, "[V]PS") {
+		t.Fatalf("FAIL: busy-port VPS choice missing: %s", stderr)
 	}
 	h.assertNoHostAdmin()
 }
@@ -971,8 +1043,16 @@ func TestInstallRequiresRoot(t *testing.T) {
 		t.Fatal(stdout)
 	}
 	line := oneLine(t, stdout, "Fehler:")
-	if !strings.Contains(line, "root") {
-		t.Fatalf("line=%s", line)
+	if !strings.Contains(line, "root") || !strings.Contains(line, "sudo") {
+		t.Fatalf("FAIL: root message missing sudo hint: %s", line)
+	}
+	code, stdout, _ = h.run("sh", installTokenA, "", []string{"--yes"}, []string{"STUB_UID=1"}, false)
+	if code == 0 {
+		t.Fatal(stdout)
+	}
+	line = oneLine(t, stdout, "Error:")
+	if !strings.Contains(line, "root") || !strings.Contains(line, "sudo") {
+		t.Fatalf("FAIL: english root message missing sudo hint: %s", line)
 	}
 	if h.calls() != "" {
 		t.Fatal("docker was called")
@@ -997,50 +1077,65 @@ func TestInstallRejectsUnsupportedArch(t *testing.T) {
 }
 
 func TestInstallDockerMissing(t *testing.T) {
-	t.Run("noninteractive", func(t *testing.T) {
+	t.Run("no-docker-install noninteractive", func(t *testing.T) {
 		h := newInstallHostOpt(t, false)
-		code, stdout, _ := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, nil, false)
+		code, stdout, stderr := h.run("sh", installTokenA, "", []string{"--yes", "--no-docker-install", "--lang", "de"}, nil, false)
 		if code == 0 {
 			t.Fatalf("FAIL: missing docker must not succeed: %s", stdout)
 		}
 		line := oneLine(t, stdout, "Fehler:")
 		if !strings.Contains(line, "nicht-interaktiv") || !strings.Contains(line, "Docker") {
-			t.Fatalf("FAIL: missing docker was not rejected before any pull or run: %s", line)
+			t.Fatalf("FAIL: --no-docker-install with --yes did not keep the old abort: %s", line)
+		}
+		if strings.Contains(stderr, "[j/N]") || strings.Contains(stderr, "[y/N]") {
+			t.Fatalf("FAIL: non-interactive --no-docker-install asked a question: %s", stderr)
 		}
 		if _, err := os.Stat(filepath.Join(h.state, "curl.log")); !os.IsNotExist(err) {
-			t.Fatal("docker install was attempted")
+			t.Fatal("FAIL: --no-docker-install still ran the Docker install script")
+		}
+		if h.runArgs("pull") != nil || h.runArgs("run") != nil {
+			t.Fatal("container was started")
 		}
 	})
-	t.Run("decline", func(t *testing.T) {
+	t.Run("no-docker-install decline", func(t *testing.T) {
 		h := newInstallHostOpt(t, false)
-		code, stdout, stderr := h.run("sh", installTokenA, "n\n", []string{"--lang", "de"}, nil, false)
+		code, stdout, stderr := h.run("sh", installTokenA, "n\n", []string{"--no-docker-install", "--lang", "de"}, nil, false)
 		if code == 0 {
 			t.Fatalf("FAIL: declined docker install must not succeed: %s", stdout)
 		}
 		line := oneLine(t, stdout, "Fehler:")
-		if !strings.Contains(line, "Docker") {
-			t.Fatalf("FAIL: missing docker was not rejected before any pull or run: %s", line)
+		if !strings.Contains(line, "Docker") || !strings.Contains(line, "nicht bestätigt") {
+			t.Fatalf("FAIL: --no-docker-install did not keep the decline path: %s", line)
 		}
-		if !strings.Contains(stderr, "get.docker.com") {
+		if !strings.Contains(stderr, "get.docker.com") || !strings.Contains(stderr, "[j/N]") {
 			t.Fatalf("FAIL: docker offer missing from stderr: %s", stderr)
 		}
 		if _, err := os.Stat(filepath.Join(h.state, "curl.log")); !os.IsNotExist(err) {
-			t.Fatal("docker install was attempted after decline")
+			t.Fatal("FAIL: docker install was attempted after decline")
 		}
 	})
-	t.Run("accepts stub", func(t *testing.T) {
+	t.Run("no-docker-install accepts stub", func(t *testing.T) {
 		h := newInstallHostOpt(t, false)
-		code, stdout, _ := h.run("sh", installTokenA, "j\n", []string{"--lang", "de"}, []string{"STUB_ALLOW_DOCKER_INSTALL=1"}, false)
+		code, stdout, stderr := h.run("sh", installTokenA, "j\n", []string{"--no-docker-install", "--lang", "de"}, []string{"STUB_ALLOW_DOCKER_INSTALL=1"}, false)
 		if code == 0 {
 			t.Fatalf("FAIL: stub install cannot produce a real docker: %s", stdout)
 		}
-		oneLine(t, stdout, "Fehler:")
+		line := oneLine(t, stdout, "Fehler:")
+		if !strings.Contains(line, "docker") && !strings.Contains(line, "Docker") {
+			t.Fatalf("line=%s", line)
+		}
+		if !strings.Contains(stderr, "[j/N]") {
+			t.Fatalf("FAIL: confirmed install skipped the question: %s", stderr)
+		}
 		b, err := os.ReadFile(filepath.Join(h.state, "curl.log"))
 		if err != nil {
 			t.Fatalf("FAIL: docker install was not attempted: %v", err)
 		}
 		if !strings.Contains(string(b), "https://get.docker.com") {
 			t.Fatalf("curl log=%s", b)
+		}
+		if h.runArgs("run") != nil {
+			t.Fatal("container was started")
 		}
 	})
 }
@@ -1083,7 +1178,7 @@ func TestInstallWaitingTokenIsNotSuccess(t *testing.T) {
 
 func TestInstallHiddenTokenPrompt(t *testing.T) {
 	h := newInstallHost(t)
-	tty := "j\n" + installTokenA + "\n"
+	tty := installTokenA + "\n"
 	code, stdout, stderr := h.run("sh", "", tty, []string{"--lang", "de"}, nil, false)
 	if code != 0 {
 		t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
@@ -1093,5 +1188,684 @@ func TestInstallHiddenTokenPrompt(t *testing.T) {
 	if !strings.Contains(stderr, "verdeckt") {
 		t.Fatalf("stderr=%s", stderr)
 	}
+	if strings.Contains(stderr, "Passen diese Ports") {
+		t.Fatalf("FAIL: token prompt was preceded by the port question: %s", stderr)
+	}
 	assertEnvFile(t, h.envFile, installTokenA)
+}
+
+func (h *installHost) assertNoContainer() {
+	h.t.Helper()
+	if h.runArgs("pull") != nil || h.runArgs("run") != nil {
+		h.t.Fatal("FAIL: container was started")
+	}
+}
+
+func mintLoopbackCert(t *testing.T) ([]byte, tls.Certificate) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "jarnis-install-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(2 * time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(2 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return caPEM, tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}
+}
+
+type redeemCapture struct {
+	mu        sync.Mutex
+	hit       int
+	body      []byte
+	method    string
+	ctype     string
+	hasAction bool
+}
+
+func newRedeemServer(t *testing.T, mode string) (string, string, *redeemCapture) {
+	t.Helper()
+	cap := &redeemCapture{}
+	caPEM, cert := mintLoopbackCert(t)
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/honeypots/install-code.php" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 8192))
+		var raw map[string]json.RawMessage
+		_ = json.Unmarshal(body, &raw)
+		_, hasAction := raw["action"]
+		cap.mu.Lock()
+		cap.hit++
+		cap.body = append([]byte(nil), body...)
+		cap.method = r.Method
+		cap.ctype = r.Header.Get("Content-Type")
+		cap.hasAction = hasAction
+		cap.mu.Unlock()
+		if mode == "hang" {
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch mode {
+		case "200":
+			fmt.Fprintf(w, `{"apiToken":"%s"}`, installTokenA)
+		case "200-id":
+			fmt.Fprintf(w, `{"honeypotId":42,"apiToken":"%s"}`, installTokenA)
+		case "200-id-after":
+			fmt.Fprintf(w, `{"apiToken":"%s","honeypotId":7}`, installTokenA)
+		case "404":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"invalid_code"}`)
+		case "409":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"error":"already_connected"}`)
+		case "429":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":"rate_limited"}`)
+		case "500":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":"nope"}`)
+		case "badjson":
+			_, _ = io.WriteString(w, `{"apiToken":`)
+		case "notoken":
+			_, _ = io.WriteString(w, `{"honeypotId":1}`)
+		case "badtoken":
+			_, _ = io.WriteString(w, `{"apiToken":"hpt_short"}`)
+		default:
+			t.Errorf("unknown redeem mode %s", mode)
+			http.Error(w, "mode", http.StatusInternalServerError)
+		}
+	}))
+	srv.EnableHTTP2 = false
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	rawURL := srv.URL + "/api/honeypots/install-code.php"
+	if !strings.HasPrefix(rawURL, "https://127.0.0.1:") {
+		t.Fatalf("unexpected test server url %s", rawURL)
+	}
+	return rawURL, caPath, cap
+}
+
+func redeemEnv(rawURL, ca string, extra ...string) []string {
+	env := []string{
+		"JARNIS_INSTALL_CODE_URL=" + rawURL,
+		"JARNIS_INSTALL_CODE_CA=" + ca,
+	}
+	return append(env, extra...)
+}
+
+func assertRedeemRequest(t *testing.T, cap *redeemCapture, code string) {
+	t.Helper()
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if cap.hit != 1 {
+		t.Fatalf("FAIL: redeem hits=%d, want 1", cap.hit)
+	}
+	if cap.method != http.MethodPost {
+		t.Fatalf("FAIL: method %s", cap.method)
+	}
+	if !strings.HasPrefix(cap.ctype, "application/json") {
+		t.Fatalf("FAIL: content-type %q", cap.ctype)
+	}
+	if cap.hasAction || strings.Contains(string(cap.body), "action") {
+		t.Fatal("FAIL: action field was sent")
+	}
+	var got struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(cap.body), &got); err != nil {
+		t.Fatal("FAIL: redeem body was not the expected JSON object")
+	}
+	if got.Code != code {
+		t.Fatal("FAIL: redeemed code did not match the value passed to --install-code")
+	}
+}
+
+func assertCurlStdin(t *testing.T, h *installHost, code string) {
+	t.Helper()
+	log := h.curlLog()
+	if !strings.Contains(log, "--data-binary") || !strings.Contains(log, "@-") {
+		t.Fatalf("FAIL: install code was not passed to curl on stdin (--data-binary @-): log %d bytes", len(log))
+	}
+	if code != "" && strings.Contains(log, code) {
+		t.Fatal("FAIL: install code appeared as a curl argument")
+	}
+	if strings.Contains(log, installTokenA) {
+		t.Fatal("FAIL: token appeared as a curl argument")
+	}
+	if strings.Contains(log, "jarnis.io") {
+		t.Fatal("FAIL: test contacted jarnis.io")
+	}
+}
+
+func TestInstallNoFlagsNoPortQuestionUsesDefaults(t *testing.T) {
+	t.Run("tty", func(t *testing.T) {
+		h := newInstallHost(t)
+		code, stdout, stderr := h.run("sh", installTokenA, "j\n", []string{"--lang", "de"}, nil, false)
+		if code != 0 {
+			t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+		}
+		line := oneLine(t, stdout, "Erfolg:")
+		if !strings.Contains(line, "9022") || !strings.Contains(line, "9995") {
+			t.Fatalf("line=%s", line)
+		}
+		if strings.Contains(stderr, "Passen diese Ports") || strings.Contains(stderr, "Are these ports correct") {
+			t.Fatalf("FAIL: port question was asked: %s", stderr)
+		}
+		got := h.published()
+		for _, p := range strings.Fields(installDefaultPorts) {
+			if !got[p] {
+				t.Fatalf("FAIL: missing default port %s in %v", p, got)
+			}
+		}
+	})
+	t.Run("no-tty", func(t *testing.T) {
+		h := newInstallHost(t)
+		code, stdout, stderr := h.run("sh", installTokenA, "", nil, []string{"LANG=de_DE.UTF-8"}, true)
+		if code != 0 {
+			t.Fatalf("FAIL: token without flags should install default ports: code=%d\n%s\n%s", code, stdout, stderr)
+		}
+		oneLine(t, stdout, "Erfolg:")
+		if strings.Contains(stderr, "Passen diese Ports") || strings.Contains(stderr, "?") {
+			t.Fatalf("FAIL: no-tty run asked a question: %s", stderr)
+		}
+		got := h.published()
+		for _, p := range strings.Fields(installDefaultPorts) {
+			if !got[p] {
+				t.Fatalf("FAIL: missing default port %s", p)
+			}
+		}
+	})
+}
+
+func TestInstallBusyDefaultsAsksForNewList(t *testing.T) {
+	h := newInstallHost(t)
+	tty := "n\n" + strings.ReplaceAll(installChangedPorts, ",", " ") + "\n"
+	code, stdout, stderr := h.run("sh", installTokenA, tty, []string{"--lang", "de"}, []string{"STUB_BUSY_PORTS=9022"}, false)
+	if code != 0 {
+		t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+	}
+	oneLine(t, stdout, "Erfolg:")
+	if strings.Contains(stderr, "Passen diese Ports") {
+		t.Fatalf("FAIL: unconditional port question was asked: %s", stderr)
+	}
+	if !strings.Contains(stderr, "9022") || !strings.Contains(stderr, "[n]eue") {
+		t.Fatalf("FAIL: busy ports were not offered for a new list: %s", stderr)
+	}
+	got := h.published()
+	if !got["2222:22"] || got["9022:22"] {
+		t.Fatalf("ports %v", got)
+	}
+}
+
+func TestInstallBusyDefaultsAbortsWithoutTTY(t *testing.T) {
+	t.Run("de", func(t *testing.T) {
+		h := newInstallHost(t)
+		code, stdout, stderr := h.run("sh", installTokenA, "", nil, []string{"LANG=de_DE.UTF-8", "STUB_BUSY_PORTS=9022"}, true)
+		if code == 0 {
+			t.Fatalf("FAIL: busy defaults succeeded: %s", stdout)
+		}
+		line := oneLine(t, stdout, "Fehler:")
+		if !strings.Contains(line, "9022") || !strings.Contains(line, "belegt") {
+			t.Fatalf("FAIL: busy list missing: %s", line)
+		}
+		if strings.Contains(stderr, "[n]eue") || strings.Contains(stderr, "Passen diese Ports") || strings.Contains(stderr, "?") {
+			t.Fatalf("FAIL: no-tty run asked a question: %s", stderr)
+		}
+		h.assertNoContainer()
+	})
+	t.Run("en", func(t *testing.T) {
+		h := newInstallHost(t)
+		code, stdout, stderr := h.run("sh", installTokenA, "", []string{"--lang", "en"}, []string{"STUB_BUSY_PORTS=9022"}, true)
+		if code == 0 {
+			t.Fatalf("FAIL: busy defaults succeeded: %s", stdout)
+		}
+		line := oneLine(t, stdout, "Error:")
+		if !strings.Contains(line, "9022") || !strings.Contains(line, "in use") {
+			t.Fatalf("FAIL: busy list missing: %s", line)
+		}
+		if strings.Contains(stderr, "[n]ew") || strings.Contains(stderr, "?") {
+			t.Fatalf("FAIL: no-tty run asked a question: %s", stderr)
+		}
+		h.assertNoContainer()
+	})
+}
+
+func TestInstallBusyDefaultsBadAnswer(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, _ := h.run("sh", installTokenA, "x\n", []string{"--lang", "de"}, []string{"STUB_BUSY_PORTS=9022"}, false)
+	if code == 0 {
+		t.Fatalf("FAIL: bad answer succeeded: %s", stdout)
+	}
+	line := oneLine(t, stdout, "Fehler:")
+	if !strings.Contains(line, "nicht erkannt") {
+		t.Fatalf("line=%s", line)
+	}
+	h.assertNoContainer()
+}
+
+func dockerInstallLinkEnv(h *installHost) []string {
+	h.t.Helper()
+	stub, err := filepath.Abs("testdata/docker-install-stub.sh")
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return []string{
+		"STUB_ALLOW_DOCKER_INSTALL=1",
+		"STUB_DOCKER_BIN=" + stub,
+		"STUB_DOCKER_LINK=" + filepath.Join(h.bin, "docker"),
+	}
+}
+
+func TestInstallDockerAutoInstallWithoutPrompt(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		notice   string
+		question string
+		success  string
+	}{
+		{name: "de", args: []string{"--lang", "de"}, notice: "wird jetzt ausgeführt", question: "[j/N]", success: "Erfolg:"},
+		{name: "en", args: nil, notice: "Running the official install script", question: "[y/N]", success: "Success:"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newInstallHostOpt(t, false)
+			env := append(dockerInstallLinkEnv(h), "STUB_DOCKER_INSTALL_OK=1")
+			code, stdout, stderr := h.run("sh", installTokenA, "n\n", tc.args, env, false)
+			if code != 0 {
+				t.Fatalf("FAIL: docker install without a flag asked or aborted: code=%d\n%s\n%s", code, stdout, stderr)
+			}
+			oneLine(t, stdout, tc.success)
+			if strings.Contains(stderr, tc.question) {
+				t.Fatalf("FAIL: docker install asked a question: %s", stderr)
+			}
+			if !strings.Contains(stderr, "get.docker.com") || !strings.Contains(stderr, tc.notice) {
+				t.Fatalf("FAIL: one-line docker install notice missing: %s", stderr)
+			}
+			if strings.Count(strings.TrimSuffix(stderr, "\n"), "\n") != 0 {
+				t.Fatalf("FAIL: docker notice was not a single line: %s", stderr)
+			}
+			log := h.curlLog()
+			if !strings.Contains(log, "https://get.docker.com") {
+				t.Fatalf("FAIL: official docker script was not used: %s", log)
+			}
+			h.assertHardenedRun(installTokenA)
+		})
+	}
+}
+
+func TestInstallDockerAutoInstallFailure(t *testing.T) {
+	t.Run("script fails", func(t *testing.T) {
+		h := newInstallHostOpt(t, false)
+		env := append(dockerInstallLinkEnv(h), "STUB_DOCKER_INSTALL_FAIL=1")
+		code, stdout, stderr := h.run("sh", installTokenA, "n\n", []string{"--lang", "de"}, env, false)
+		if code == 0 {
+			t.Fatalf("FAIL: failed docker install succeeded: %s", stdout)
+		}
+		line := oneLine(t, stdout, "Fehler:")
+		if !strings.Contains(line, "nicht installiert") && !strings.Contains(line, "konnte nicht installiert") {
+			t.Fatalf("FAIL: docker failure message missing: %s", line)
+		}
+		if strings.Contains(stderr, "[j/N]") {
+			t.Fatalf("FAIL: failure path asked a question: %s", stderr)
+		}
+		h.assertNoContainer()
+	})
+	t.Run("still missing", func(t *testing.T) {
+		h := newInstallHostOpt(t, false)
+		code, stdout, stderr := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de"}, []string{"STUB_ALLOW_DOCKER_INSTALL=1"}, false)
+		if code == 0 {
+			t.Fatalf("FAIL: missing docker after install succeeded: %s", stdout)
+		}
+		line := oneLine(t, stdout, "Fehler:")
+		if !strings.Contains(line, "weiterhin nicht verfügbar") {
+			t.Fatalf("FAIL: still-missing message: %s", line)
+		}
+		if strings.Contains(stderr, "[j/N]") {
+			t.Fatalf("FAIL: still-missing path asked a question: %s", stderr)
+		}
+		if !strings.Contains(h.curlLog(), "https://get.docker.com") {
+			t.Fatal("FAIL: docker install was not attempted")
+		}
+		h.assertNoContainer()
+	})
+}
+
+func TestInstallHelpMentionsInstallCodeAndNoDockerInstall(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, stderr := h.run("sh", "", "", []string{"--help", "--lang", "de"}, nil, false)
+	if code != 0 || stderr != "" {
+		t.Fatalf("code=%d stderr=%s", code, stderr)
+	}
+	for _, part := range []string{"--install-code", "--no-docker-install", "Standardeingabe", "Prozessliste"} {
+		if !strings.Contains(stdout, part) {
+			t.Fatalf("FAIL: german help missing %s", part)
+		}
+	}
+	code, stdout, stderr = h.run("sh", "", "", []string{"--help"}, nil, false)
+	if code != 0 || stderr != "" {
+		t.Fatalf("code=%d stderr=%s", code, stderr)
+	}
+	for _, part := range []string{"--install-code", "--no-docker-install", "standard input", "process list"} {
+		if !strings.Contains(stdout, part) {
+			t.Fatalf("FAIL: english help missing %s", part)
+		}
+	}
+	if h.calls() != "" || h.curlLog() != "" {
+		t.Fatal("help invoked docker or curl")
+	}
+}
+
+func TestInstallCodeRedeemSuccess(t *testing.T) {
+	modes := []string{"200", "200-id", "200-id-after"}
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			h := newInstallHost(t)
+			rawURL, ca, cap := newRedeemServer(t, mode)
+			code, stdout, stderr := h.run("sh", "", "", []string{"--lang", "de", "--install-code", installCode}, redeemEnv(rawURL, ca), false)
+			h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+			if code != 0 {
+				t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+			}
+			oneLine(t, stdout, "Erfolg:")
+			assertRedeemRequest(t, cap, installCode)
+			assertCurlStdin(t, h, installCode)
+			h.assertHardenedRun(installTokenA)
+			assertEnvFile(t, h.envFile, installTokenA)
+			if strings.Contains(stdout, "42") || strings.Contains(stderr, "42") {
+				t.Fatalf("FAIL: honeypotId was printed: %s %s", stdout, stderr)
+			}
+		})
+	}
+	t.Run("english", func(t *testing.T) {
+		h := newInstallHost(t)
+		rawURL, ca, cap := newRedeemServer(t, "200")
+		code, stdout, stderr := h.run("sh", "", "", []string{"--install-code", installCode}, redeemEnv(rawURL, ca), false)
+		if code != 0 {
+			t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+		}
+		oneLine(t, stdout, "Success:")
+		assertRedeemRequest(t, cap, installCode)
+		h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+	})
+}
+
+func TestInstallCodeWidePatternStillRedeemed(t *testing.T) {
+	h := newInstallHost(t)
+	wide := "hpi_abcdefghijklmnop"
+	rawURL, ca, cap := newRedeemServer(t, "200")
+	code, stdout, stderr := h.run("sh", "", "", []string{"--yes", "--lang", "de", "--install-code", wide}, redeemEnv(rawURL, ca), false)
+	h.assertSecretsHidden(stdout, stderr, wide, installTokenA)
+	if code != 0 {
+		t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+	}
+	assertRedeemRequest(t, cap, wide)
+	assertCurlStdin(t, h, wide)
+}
+
+func TestInstallCodeRejectedLocally(t *testing.T) {
+	bad := []string{"hpi_short", "hpi_0123456789abcde!", "HPI_0123456789abcdef0123456789abcdef", "hpi_0123456789abcde"}
+	for _, sample := range bad {
+		t.Run(sample, func(t *testing.T) {
+			h := newInstallHost(t)
+			code, stdout, stderr := h.run("sh", "", "", []string{"--yes", "--lang", "de", "--install-code", sample}, nil, false)
+			h.assertSecretsHidden(stdout, stderr, sample)
+			if code == 0 {
+				t.Fatalf("FAIL: bad install code succeeded: %s", stdout)
+			}
+			line := oneLine(t, stdout, "Fehler:")
+			if !strings.Contains(line, "Format") {
+				t.Fatalf("FAIL: format error missing: %s", line)
+			}
+			if h.curlLog() != "" {
+				t.Fatal("FAIL: invalid install code still opened a connection")
+			}
+			h.assertNoContainer()
+		})
+	}
+	t.Run("english", func(t *testing.T) {
+		h := newInstallHost(t)
+		code, stdout, _ := h.run("sh", "", "", []string{"--yes", "--install-code", "hpi_short"}, nil, false)
+		if code == 0 {
+			t.Fatal(stdout)
+		}
+		line := oneLine(t, stdout, "Error:")
+		if !strings.Contains(line, "format") {
+			t.Fatalf("line=%s", line)
+		}
+		if h.curlLog() != "" {
+			t.Fatal("FAIL: invalid install code still opened a connection")
+		}
+	})
+}
+
+func TestInstallCodeRedeemErrors(t *testing.T) {
+	cases := []struct {
+		mode string
+		de   string
+		en   string
+		max  string
+	}{
+		{mode: "404", de: "ungültig, abgelaufen oder bereits benutzt", en: "invalid, expired, or already used"},
+		{mode: "409", de: "bereits verbunden", en: "already connected"},
+		{mode: "429", de: "Zu viele", en: "Too many"},
+		{mode: "500", de: "nicht eingelöst", en: "could not be redeemed"},
+		{mode: "badjson", de: "nicht eingelöst", en: "could not be redeemed"},
+		{mode: "notoken", de: "nicht eingelöst", en: "could not be redeemed"},
+		{mode: "badtoken", de: "nicht eingelöst", en: "could not be redeemed"},
+		{mode: "hang", de: "nicht eingelöst", en: "could not be redeemed", max: "2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			for _, lang := range []struct {
+				args   []string
+				prefix string
+				needle string
+			}{
+				{args: []string{"--lang", "de"}, prefix: "Fehler:", needle: tc.de},
+				{args: nil, prefix: "Error:", needle: tc.en},
+			} {
+				t.Run(lang.prefix, func(t *testing.T) {
+					h := newInstallHost(t)
+					rawURL, ca, cap := newRedeemServer(t, tc.mode)
+					extra := redeemEnv(rawURL, ca)
+					if tc.max != "" {
+						extra = append(extra, "JARNIS_INSTALL_CODE_MAX_TIME="+tc.max)
+					}
+					args := append(append([]string{}, lang.args...), "--install-code", installCode)
+					code, stdout, stderr := h.run("sh", "", "", args, extra, false)
+					h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+					if code == 0 {
+						t.Fatalf("FAIL: %s succeeded: %s", tc.mode, stdout)
+					}
+					line := oneLine(t, stdout, lang.prefix)
+					if !strings.Contains(line, lang.needle) {
+						t.Fatalf("FAIL: message %q missing from %s", lang.needle, line)
+					}
+					if h.curlLog() == "" || cap.hit == 0 {
+						t.Fatal("FAIL: exchange was not attempted")
+					}
+					assertCurlStdin(t, h, installCode)
+					h.assertNoContainer()
+					if _, err := os.Stat(h.envFile); !os.IsNotExist(err) {
+						t.Fatal("FAIL: env file written after a failed redeem")
+					}
+				})
+			}
+		})
+	}
+	t.Run("network", func(t *testing.T) {
+		h := newInstallHost(t)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		if err := ln.Close(); err != nil {
+			t.Fatal(err)
+		}
+		ca := filepath.Join(t.TempDir(), "ca.pem")
+		if err := os.WriteFile(ca, []byte("not-a-certificate\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rawURL := fmt.Sprintf("https://127.0.0.1:%d/api/honeypots/install-code.php", port)
+		code, stdout, stderr := h.run("sh", "", "", []string{"--lang", "de", "--install-code", installCode}, redeemEnv(rawURL, ca, "JARNIS_INSTALL_CODE_MAX_TIME=2"), false)
+		h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+		if code == 0 {
+			t.Fatalf("FAIL: network error succeeded: %s", stdout)
+		}
+		line := oneLine(t, stdout, "Fehler:")
+		if !strings.Contains(line, "nicht eingelöst") {
+			t.Fatalf("FAIL: network message missing: %s", line)
+		}
+		if !strings.Contains(h.curlLog(), "127.0.0.1") {
+			t.Fatal("FAIL: curl was not invoked for the network error")
+		}
+		assertCurlStdin(t, h, installCode)
+		h.assertNoContainer()
+	})
+}
+
+func TestInstallCodeConflictsWithToken(t *testing.T) {
+	h := newInstallHost(t)
+	rawURL, ca, cap := newRedeemServer(t, "200")
+	code, stdout, stderr := h.run("sh", installTokenA, "", []string{"--yes", "--lang", "de", "--install-code", installCode}, redeemEnv(rawURL, ca), false)
+	h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+	if code == 0 {
+		t.Fatalf("FAIL: install code combined with HONEYPOT_TOKEN succeeded: %s", stdout)
+	}
+	line := oneLine(t, stdout, "Fehler:")
+	if !strings.Contains(line, "--install-code") || !strings.Contains(line, "HONEYPOT_TOKEN") || !strings.Contains(line, "schließen sich aus") {
+		t.Fatalf("FAIL: conflict message: %s", line)
+	}
+	if cap.hit != 0 || h.curlLog() != "" {
+		t.Fatal("FAIL: conflict still redeemed the code")
+	}
+	h.assertNoContainer()
+
+	h = newInstallHost(t)
+	path := filepath.Join(h.state, "token.file")
+	if err := os.WriteFile(path, []byte(installTokenA+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rawURL, ca, cap = newRedeemServer(t, "200")
+	code, stdout, stderr = h.run("sh", "", "", []string{"--yes", "--install-code", installCode, "--token-file", path}, redeemEnv(rawURL, ca), false)
+	h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+	if code == 0 {
+		t.Fatalf("FAIL: install code combined with --token-file succeeded: %s", stdout)
+	}
+	line = oneLine(t, stdout, "Error:")
+	if !strings.Contains(line, "mutually exclusive") {
+		t.Fatalf("FAIL: english conflict message: %s", line)
+	}
+	if cap.hit != 0 {
+		t.Fatal("FAIL: conflict still redeemed the code")
+	}
+	h.assertNoContainer()
+}
+
+func TestInstallCodeURLOverrideIsLoopbackOnly(t *testing.T) {
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, []byte("not-a-certificate\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad := []string{
+		"http://127.0.0.1/api/honeypots/install-code.php",
+		"https://example.com/api/honeypots/install-code.php",
+		"https://jarnis.io/api/honeypots/install-code.php",
+		"https://127.0.0.1.example/api/honeypots/install-code.php",
+		"https://user@127.0.0.1/api/honeypots/install-code.php",
+		"https://127.0.0.1:9/other.php",
+	}
+	for _, rawURL := range bad {
+		t.Run(rawURL, func(t *testing.T) {
+			h := newInstallHost(t)
+			code, stdout, stderr := h.run("sh", "", "", []string{"--yes", "--lang", "de", "--install-code", installCode}, []string{
+				"JARNIS_INSTALL_CODE_URL=" + rawURL,
+				"JARNIS_INSTALL_CODE_CA=" + ca,
+			}, false)
+			h.assertSecretsHidden(stdout, stderr, installCode)
+			if code == 0 {
+				t.Fatalf("FAIL: override %s was accepted", rawURL)
+			}
+			line := oneLine(t, stdout, "Fehler:")
+			if !strings.Contains(line, "nicht zulässig") {
+				t.Fatalf("FAIL: override rejection missing: %s", line)
+			}
+			if h.curlLog() != "" {
+				t.Fatalf("FAIL: disallowed URL was requested (%d bytes of curl log)", len(h.curlLog()))
+			}
+			h.assertNoContainer()
+		})
+	}
+	t.Run("missing-ca", func(t *testing.T) {
+		h := newInstallHost(t)
+		code, stdout, _ := h.run("sh", "", "", []string{"--yes", "--lang", "en", "--install-code", installCode}, []string{
+			"JARNIS_INSTALL_CODE_URL=https://127.0.0.1:9/api/honeypots/install-code.php",
+		}, false)
+		if code == 0 {
+			t.Fatal(stdout)
+		}
+		line := oneLine(t, stdout, "Error:")
+		if !strings.Contains(line, "not allowed") {
+			t.Fatalf("line=%s", line)
+		}
+		if h.curlLog() != "" {
+			t.Fatal("FAIL: loopback URL without a CA file was requested")
+		}
+	})
+}
+
+func TestInstallCodeScriptPinsHTTPS(t *testing.T) {
+	b, err := os.ReadFile("jarnis-honeypot-install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(b)
+	if !strings.Contains(text, "https://jarnis.io/api/honeypots/install-code.php") {
+		t.Fatal("FAIL: production install-code URL missing")
+	}
+	if strings.Contains(text, "--insecure") || strings.Contains(text, "curl -k") || strings.Contains(text, "set -x") || strings.Contains(text, "set -o xtrace") {
+		t.Fatal("FAIL: installer disables TLS verification or enables xtrace")
+	}
 }
