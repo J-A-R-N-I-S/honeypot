@@ -1283,6 +1283,11 @@ auto_ports() {
 
 # --- arguments --------------------------------------------------------------
 
+# Everything below runs from main, called on the last line. A download that
+# breaks off in "curl | sh" therefore starts nothing, and no child process
+# can read the rest of the script from stdin.
+main() {
+
 if [ -n "${LC_ALL:-}" ]; then
     pick_lang "$LC_ALL" || true
 elif [ -n "${LANG:-}" ]; then
@@ -1597,3 +1602,6 @@ if ! run_container; then
 fi
 CREATED=1
 finish_decision "$(wait_decision)" new
+}
+
+main "$@"
