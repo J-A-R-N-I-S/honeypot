@@ -31,6 +31,15 @@ The named volume `jarnis-honeypot-state` holds the SSH host key (`/var/lib/jarni
 3. Check: `ssh user@HOST` fails, `curl http://HOST:8080/` shows the login page, the attempt appears on the dashboard.
 4. Install the host auto-update timer (the container cannot pull Hub). See [Auto-update](#auto-update-docker-hub) or https://jarnis.io/guides/honeypot-auto-update.html
 
+Short form with the one-time code from the portal (valid for 30 minutes, works once). The sensor exchanges it for its token on the first start and keeps the token on the state volume (`enroll.json`, mode 0600), so keep the volume:
+
+```sh
+docker run -d --name jarnis-honeypot --restart unless-stopped --cap-drop ALL \
+  -v jarnis-honeypot-state:/var/lib/jarnis-honeypot \
+  -p 9022:22 -p 23:23 -p 80:8080 \
+  -e HONEYPOT_CODE=hpi_… jarnis/honeypot
+```
+
 Only **one** environment variable is required. In the app, `${HONEYPOT_TOKEN}` is a placeholder — paste the real secret into `-e HONEYPOT_TOKEN=…`.
 
 Image on Docker Hub: https://hub.docker.com/r/jarnis/honeypot
@@ -119,7 +128,8 @@ Needs bind rights for :22 / :23 (root or `cap_net_bind_service`).
 
 | Variable | Required | Default |
 |----------|----------|---------|
-| `HONEYPOT_TOKEN` | **yes** | full `hpt_…` from create/rotate |
+| `HONEYPOT_TOKEN` | **yes**, or `HONEYPOT_CODE` | full `hpt_…` from create/rotate |
+| `HONEYPOT_CODE` | no | one-time `hpi_…` code from the portal, used when no token is set |
 | `SSH_CONTAINER_PORT` | no | `22` |
 | `TELNET_CONTAINER_PORT` | no | `23` |
 | `HTTP_CONTAINER_PORT` | no | `8080` |
