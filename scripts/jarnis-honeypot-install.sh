@@ -123,7 +123,7 @@ pick_lang() {
 usage() {
     if [ "$LANG_CODE" = de ]; then
         cat <<'EOF'
-Aufruf: jarnis-honeypot-install.sh [Optionen]
+Aufruf: jarnis-honeypot-install.sh [Optionen] [hpi_CODE]
 
 Installiert den JARNIS-Honeypot (Image jarnis/honeypot auf Docker Hub)
 auf den Standard-Ports und verbindet den Sensor mit Ihrem hpt_-Token.
@@ -146,6 +146,11 @@ Optionen:
                              Rückfrage vor dem Tausch, auch bei
                              gleichen Ports. Ein
                              Nein verbraucht den Code nicht.
+                             Der Code geht auch ohne die Option.
+                             Ohne --vps und --ports nimmt das Skript
+                             22, 23 und 80, wo sie frei sind, sonst
+                             9022, 9023 und 9080. Ein bestehender
+                             Sensor behält seine Ports.
   --no-docker-install        Docker nicht automatisch installieren
                              (Rückfrage, oder Abbruch mit --yes)
   --token-file DATEI         Token aus der ersten Zeile einer Datei
@@ -177,7 +182,7 @@ Beispiel (Token in der Umgebung, nicht in der Befehlszeile):
 EOF
     else
         cat <<'EOF'
-Usage: jarnis-honeypot-install.sh [options]
+Usage: jarnis-honeypot-install.sh [options] [hpi_CODE]
 
 Install the JARNIS honeypot (Docker Hub image jarnis/honeypot) on the
 default ports and connect the sensor with your hpt_ token.
@@ -199,6 +204,11 @@ Options:
                              redeem, including when the ports match.
                              Declining does not use
                              the code.
+                             The code also works without the option.
+                             Without --vps and --ports the script takes
+                             22, 23 and 80 where they are free, else
+                             9022, 9023 and 9080. An existing sensor
+                             keeps its ports.
   --no-docker-install        do not install Docker automatically
                              (ask, or stop when --yes is set)
   --token-file FILE          token from the first line of a file
@@ -1241,7 +1251,42 @@ maybe_reprompt_busy_defaults() {
     fi
 }
 
+# With an install code from the portal and no port option, pick the ports
+# without a question: the real ports 22, 23 and 80 where the host has them
+# free, else 9022, 9023 and 9080. An existing sensor keeps its ports,
+# unless it is an old one that publishes fewer than all eleven.
+auto_ports() {
+    if [ "$EXISTED" = 1 ]; then
+        _keep=$(docker inspect --format "$PORT_FMT" "$NAME" 2>/dev/null | sed 's|/.*$||' | tr '\n' ' ')
+        _keep=$(trim "$_keep")
+        _count=0
+        for _pair in $_keep; do
+            _count=$((_count + 1))
+        done
+        if [ "$_count" -eq 11 ]; then
+            PORTS=$_keep
+            return 0
+        fi
+    fi
+    _picked=
+    for _try in 22:22:9022 23:23:9023 80:8080:9080; do
+        _fallback=${_try##*:}
+        PORTS=${_try%:*}
+        if ! ports_free; then
+            PORTS="$_fallback:${PORTS#*:}"
+        fi
+        _picked="$_picked $PORTS"
+    done
+    PORTS="${_picked# } ${VPS_PORTS#22:22 23:23 80:8080 }"
+    BUSY_CSV=
+}
+
 # --- arguments --------------------------------------------------------------
+
+# Everything below runs from main, called on the last line. A download that
+# breaks off in "curl | sh" therefore starts nothing, and no child process
+# can read the rest of the script from stdin.
+main() {
 
 if [ -n "${LC_ALL:-}" ]; then
     pick_lang "$LC_ALL" || true
@@ -1343,6 +1388,13 @@ while [ $# -gt 0 ]; do
         -*)
             bi_usage "Unbekannte Option: $1." "Unknown option: $1."
             ;;
+        hpi_*)
+            if [ -n "$INSTALL_CODE" ]; then
+                bi_usage "Unerwartetes Argument." "Unexpected argument."
+            fi
+            INSTALL_CODE=$1
+            shift
+            ;;
         *)
             bi_usage "Unerwartetes Argument." "Unexpected argument."
             ;;
@@ -1439,6 +1491,10 @@ elif [ "$VPS" = 1 ]; then
     prompt "$(msg_vps_warn)"
     PORTS=$VPS_PORTS
     PORTS_MODE=vps
+elif [ -n "$INSTALL_CODE" ]; then
+    remember_ours
+    auto_ports
+    PORTS_MODE=auto
 else
     PORTS=$DEFAULT_PORTS
     PORTS_MODE=default
@@ -1546,3 +1602,6 @@ if ! run_container; then
 fi
 CREATED=1
 finish_decision "$(wait_decision)" new
+}
+
+main "$@"
