@@ -13,12 +13,13 @@
 #   volumes and bind mounts (ro/rw), network mode, labels, log driver/options
 # Published container ports are compared with the new image's
 # Config.ExposedPorts before the old container is stopped. A binding whose
-# container port is already exposed is kept. When every stale binding names
+# container port is already exposed is kept. 8080 and 8443 (images before
+# December 2026) move to 80 and 443. When every other stale binding names
 # the same container port and exactly one exposed port of the same protocol
 # is still unused, those bindings are rewritten onto that port; the host
 # address and host port stay. Any other mismatch (two or more stale container
 # ports, or more than one unused exposed port) has no unique pairing — for
-# example 9022/9023/9080 against 22/23/8080 — so that container is left as it
+# example 9022/9023/9080 against 22/23/80 — so that container is left as it
 # is and the two port lists are logged.
 #   (if the old container had no log-opt, defaults match docker-compose.yml:
 #   json-file max-size=10m max-file=3),
@@ -572,7 +573,15 @@ align_port_bindings() {
             printf "published=%s exposed=%s\n", pubs, sortjoin(exposed) > note
             close(note)
         }
-        function align(    i, p, u, s, uport, staleport, oldp) {
+        function align(    i, p, u, s, uport, staleport, oldp, moved) {
+            for (i = 1; i <= n; i++) {
+                oldp = cp[i]
+                if (oldp in exposed) continue
+                if (oldp == "8080/tcp" && ("80/tcp" in exposed)) cp[i] = "80/tcp"
+                else if (oldp == "8443/tcp" && ("443/tcp" in exposed)) cp[i] = "443/tcp"
+                else continue
+                moved = moved oldp " -> " cp[i] " host=" hostof(i) "\n"
+            }
             for (p in exposed) unused[p] = 1
             for (i = 1; i <= n; i++) {
                 if (cp[i] in exposed) delete unused[cp[i]]
@@ -583,6 +592,8 @@ align_port_bindings() {
             s = 0
             for (p in stale) { s++; staleport = p }
             if (s == 0) {
+                if (moved != "") printf "%s", moved > note
+                close(note)
                 for (i = 1; i <= n; i++) emit(i)
                 return 0
             }
@@ -590,6 +601,7 @@ align_port_bindings() {
                 summarize()
                 return 3
             }
+            if (moved != "") printf "%s", moved > note
             for (i = 1; i <= n; i++) {
                 if (cp[i] != staleport) continue
                 oldp = cp[i]

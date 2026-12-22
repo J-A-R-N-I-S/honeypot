@@ -39,11 +39,11 @@ const (
 	installCode = "hpi_0123456789abcdef0123456789abcdef"
 )
 
-const installDefaultPorts = "9022:22 9023:23 9080:8080 9443:8443 9025:25 9587:587 9465:465 9143:143 9993:993 9110:110 9995:995"
+const installDefaultPorts = "9022:22 9023:23 9080:80 9443:443 9025:25 9587:587 9465:465 9143:143 9993:993 9110:110 9995:995"
 
-const installChangedPorts = "2222:22,2323:23,8080:8080,9443:8443,9025:25,9587:587,9465:465,9143:143,9993:993,9110:110,9995:995"
+const installChangedPorts = "2222:22,2323:23,8080:80,9443:443,9025:25,9587:587,9465:465,9143:143,9993:993,9110:110,9995:995"
 
-const installPort22 = "22:22,9023:23,9080:8080,9443:8443,9025:25,9587:587,9465:465,9143:143,9993:993,9110:110,9995:995"
+const installPort22 = "22:22,9023:23,9080:80,9443:443,9025:25,9587:587,9465:465,9143:143,9993:993,9110:110,9995:995"
 
 func init() {
 	if len(installTokenA) < 40 || !strings.HasPrefix(installTokenA, "hpt_") {
@@ -509,7 +509,7 @@ func (h *installHost) assertNoHostAdmin() {
 	h.t.Fatalf("FAIL: sshd or systemctl was invoked: %s", b)
 }
 
-const installVPSPorts = "22:22 23:23 80:8080 9443:8443 9025:25 9587:587 9465:465 9143:143 9993:993 9110:110 9995:995"
+const installVPSPorts = "22:22 23:23 80:80 443:443 25:25 587:587 465:465 143:143 993:993 110:110 995:995"
 
 func (h *installHost) assertVPSPorts() {
 	h.t.Helper()
@@ -519,7 +519,7 @@ func (h *installHost) assertVPSPorts() {
 			h.t.Fatalf("FAIL: --vps did not select ports 22/23/80 (missing %s in %v)", p, got)
 		}
 	}
-	for _, p := range []string{"9022:22", "9023:23", "9080:8080"} {
+	for _, p := range []string{"9022:22", "9023:23", "9080:80"} {
 		if got[p] {
 			h.t.Fatalf("FAIL: --vps stayed on the standard ports (%s in %v)", p, got)
 		}
@@ -572,7 +572,7 @@ func TestInstallPortsChanged(t *testing.T) {
 	}
 	oneLine(t, stdout, "Erfolg:")
 	got := h.published()
-	if !got["2222:22"] || !got["2323:23"] || !got["8080:8080"] {
+	if !got["2222:22"] || !got["2323:23"] || !got["8080:80"] {
 		t.Fatalf("ports %v", got)
 	}
 	if got["9022:22"] || got["9023:23"] {
@@ -2080,9 +2080,9 @@ func TestInstallCodePicksPorts(t *testing.T) {
 		busy string
 		want []string
 	}{
-		{"free", "", []string{"22:22", "23:23", "80:8080", "9443:8443"}},
-		{"sshd", "22", []string{"9022:22", "23:23", "80:8080", "9443:8443"}},
-		{"all-busy", "22,23,80", []string{"9022:22", "9023:23", "9080:8080", "9443:8443"}},
+		{"free", "", strings.Fields(installVPSPorts)},
+		{"sshd-and-exim", "22,25", []string{"9022:22", "23:23", "80:80", "443:443", "9025:25", "587:587"}},
+		{"all-busy", "22,23,80,443,25,587,465,143,993,110,995", strings.Fields(installDefaultPorts)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

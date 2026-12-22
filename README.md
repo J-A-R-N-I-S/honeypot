@@ -18,7 +18,7 @@ docker run -d --name jarnis-honeypot --restart unless-stopped \
   --tmpfs /tmp:size=8m,mode=1777 \
   -v jarnis-honeypot-state:/var/lib/jarnis-honeypot \
   -e HONEYPOT_TOKEN=hpt_… \
-  -p 22:22 -p 23:23 -p 8080:8080 \
+  -p 22:22 -p 23:23 -p 80:80 \
   jarnis/honeypot:latest
 ```
 
@@ -28,7 +28,7 @@ Live sensor uses ~6 MB RAM. A 64 MB limit leaves room for other services without
 
 The named volume `jarnis-honeypot-state` holds the SSH host key (`/var/lib/jarnis-honeypot/ssh_host_ecdsa`) and the last good config (`config.json`, see [Startup and offline behaviour](#startup-and-offline-behaviour)). Without it the key is regenerated on every recreate (the root filesystem is read-only), and a changing fingerprint is an easy honeypot tell. Keep the volume when you recreate or update the container. With compose the volume name can be overridden with `HONEYPOT_VOLUME` (in `.env` or the environment). The default is still `jarnis-honeypot-state`, so existing installs keep their volume; set it only for a second instance or to reuse an existing volume under another name, e.g. `HONEYPOT_VOLUME=jarnis-honeypot-state-b docker compose -p hp-b up -d`.
 
-3. Check: `ssh user@HOST` fails, `curl http://HOST:8080/` shows the login page, the attempt appears on the dashboard.
+3. Check: `ssh user@HOST` fails, `curl http://HOST/` shows the login page, the attempt appears on the dashboard.
 4. Install the host auto-update timer (the container cannot pull Hub). See [Auto-update](#auto-update-docker-hub) or https://jarnis.io/guides/honeypot-auto-update.html
 
 Short form with the one-time code from the portal (valid for 30 minutes, works once). The sensor exchanges it for its token on the first start and keeps the token on the state volume (`enroll.json`, mode 0600), so keep the volume:
@@ -36,7 +36,8 @@ Short form with the one-time code from the portal (valid for 30 minutes, works o
 ```sh
 docker run -d --name jarnis-honeypot --restart unless-stopped --cap-drop ALL \
   -v jarnis-honeypot-state:/var/lib/jarnis-honeypot \
-  -p 9022:22 -p 23:23 -p 80:8080 \
+  -p 9022:22 -p 23:23 -p 80:80 -p 443:443 \
+  -p 25:25 -p 465:465 -p 587:587 -p 110:110 -p 995:995 -p 143:143 -p 993:993 \
   -e HONEYPOT_CODE=hpi_… jarnis/honeypot
 ```
 
@@ -58,13 +59,13 @@ sha256sum -c SHA256SUMS
 sh jarnis-honeypot-install.sh
 ```
 
-With a portal code the short form is one line. The code can be passed without an option, and the script then picks the ports itself: 22, 23 and 80 where the host has them free, else 9022, 9023 and 9080. An existing sensor keeps its ports. `--vps` and `--ports` still override this.
+With a portal code the short form is one line. The code can be passed without an option, and the script then picks the ports itself: the usual port of each service (22, 23, 80, 443 and the mail ports) where the host has it free, else the 9xxx port (9022, 9080, …). An existing sensor keeps its ports. `--vps` and `--ports` still override this.
 
 ```sh
 curl -fsSL https://jarnis.io/guides/jarnis-honeypot-install.sh | sudo sh -s -- hpi_…
 ```
 
-From a clone, `sh scripts/jarnis-honeypot-install.sh` is the same script. Without an install code and with no `--ports` and no `--vps` it publishes the standard ports without asking: 9022:22, 9023:23, 9080:8080, 9443:8443, 9025:25, 9587:587, 9465:465, 9143:143, 9993:993, 9110:110, 9995:995. `--vps` selects 22:22, 23:23 and 80:8080 instead of 9022, 9023 and 9080; the other eight ports stay. Port 22 collides with sshd. Move sshd first (change the port in `sshd_config`, open the firewall for the new port, reload sshd, test the new connection, and only then close the old one). If port 22 is already in use, the installer stops and starts nothing. If the standard ports are in use, it prints them and, on a terminal, asks for the VPS set or a new list; without a terminal it stops and lists the busy ports. It never changes sshd, `sshd_config`, or the firewall.
+From a clone, `sh scripts/jarnis-honeypot-install.sh` is the same script. Without an install code and with no `--ports` and no `--vps` it publishes the standard ports without asking: 9022:22, 9023:23, 9080:80, 9443:443, 9025:25, 9587:587, 9465:465, 9143:143, 9993:993, 9110:110, 9995:995. `--vps` selects the usual port of each service instead (22, 23, 80, 443, 25, 587, 465, 143, 993, 110, 995). Port 22 collides with sshd. Move sshd first (change the port in `sshd_config`, open the firewall for the new port, reload sshd, test the new connection, and only then close the old one). If port 22 is already in use, the installer stops and starts nothing. If the standard ports are in use, it prints them and, on a terminal, asks for the VPS set or a new list; without a terminal it stops and lists the busy ports. It never changes sshd, `sshd_config`, or the firewall.
 
 If Docker is missing, the installer runs the official script from `https://get.docker.com` without asking, and says so in one line. `--no-docker-install` restores the previous question, or a stop when there is no terminal or `--yes` is set. A failed install stops with an error and does not start a container.
 
@@ -88,7 +89,7 @@ docker run -d --name jarnis-honeypot --restart unless-stopped \
   --tmpfs /tmp:size=8m,mode=1777 \
   -v jarnis-honeypot-state:/var/lib/jarnis-honeypot \
   -e HONEYPOT_TOKEN=hpt_… \
-  -p 22:22 -p 23:23 -p 8080:8080 \
+  -p 22:22 -p 23:23 -p 80:80 \
   jarnis/honeypot:latest
 ```
 
@@ -104,7 +105,7 @@ docker run -d --name jarnis-honeypot --restart unless-stopped \
   --tmpfs /tmp:size=8m,mode=1777 \
   -v jarnis-honeypot-state:/var/lib/jarnis-honeypot \
   -e HONEYPOT_TOKEN=hpt_… \
-  -p 22:22 -p 23:23 -p 8080:8080 \
+  -p 22:22 -p 23:23 -p 80:80 \
   ghcr.io/j-a-r-n-i-s/honeypot:latest
 ```
 
@@ -132,8 +133,8 @@ Needs bind rights for :22 / :23 (root or `cap_net_bind_service`).
 | `HONEYPOT_CODE` | no | one-time `hpi_…` code from the portal, used when no token is set |
 | `SSH_CONTAINER_PORT` | no | `22` |
 | `TELNET_CONTAINER_PORT` | no | `23` |
-| `HTTP_CONTAINER_PORT` | no | `8080` |
-| `HTTPS_CONTAINER_PORT` | no | `8443` (self-signed certificate in the state volume, `tls.pem`) |
+| `HTTP_CONTAINER_PORT` | no | `80` |
+| `HTTPS_CONTAINER_PORT` | no | `443` (self-signed certificate in the state volume, `tls.pem`) |
 | `SMTP_CONTAINER_PORT` / `SUBMISSION_CONTAINER_PORT` / `SMTPS_CONTAINER_PORT` | no | `25` / `587` / `465` |
 | `IMAP_CONTAINER_PORT` / `IMAPS_CONTAINER_PORT` | no | `143` / `993` |
 | `POP3_CONTAINER_PORT` / `POP3S_CONTAINER_PORT` | no | `110` / `995` |
@@ -173,16 +174,16 @@ The value must be `SSH-2.0-<software>[ <comment>]`, printable ASCII, at most 253
 
 ### Optional decoys: HTTPS and mail
 
-The container also listens for HTTPS (8443) and mail: SMTP (25, 587, 465), IMAP (143, 993) and POP3 (110, 995). They are capture-only like the rest: every login is recorded and rejected, nothing is relayed, stored or delivered. Publish the ones the host should offer, for example:
+The container also listens for HTTPS (443) and mail: SMTP (25, 587, 465), IMAP (143, 993) and POP3 (110, 995). They are capture-only like the rest: every login is recorded and rejected, nothing is relayed, stored or delivered. Publish the ones the host should offer, for example:
 
 ```bash
-  -p 443:8443 -p 25:25 -p 587:587 -p 465:465 -p 143:143 -p 993:993 -p 110:110 -p 995:995
+  -p 443:443 -p 25:25 -p 587:587 -p 465:465 -p 143:143 -p 993:993 -p 110:110 -p 995:995
 ```
 
 Mail logins use e-mail addresses, so these ports feed JARNIS domain alerts. HTTPS catches exploit scans that never use plain HTTP (VPN gateways, firewalls, mail servers). Existing installs keep their ports on auto-update; the new ports take effect when the container is created with them.
 
 
-- `-p 22:22 -p 23:23 -p 8080:8080` binds on `0.0.0.0` (and `[::]`). That is intended: scanners on the internet must reach the decoy. Do not bind to `127.0.0.1`.
+- `-p 22:22 -p 23:23 -p 80:80` binds on `0.0.0.0` (and `[::]`). That is intended: scanners on the internet must reach the decoy. Do not bind to `127.0.0.1`.
 - Move the host sshd off 22 **before** starting the container (keep the old port until a login on the new one works). On Ubuntu 24.04+ that means the `ssh.socket` drop-in, see the [install guide](https://jarnis.io/guides/self-hosted-honeypot.html).
 - Docker-published ports bypass ufw. ufw rules on the host do not restrict them; filter in the provider firewall or the `DOCKER-USER` iptables chain if you need to.
 
@@ -246,7 +247,7 @@ docker run -d --name jarnis-honeypot-b --restart unless-stopped \
   --tmpfs /tmp:size=8m,mode=1777 \
   -v jarnis-honeypot-state-b:/var/lib/jarnis-honeypot \
   -e HONEYPOT_TOKEN=hpt_…second_token… \
-  -p 9122:22 -p 9123:23 -p 9180:8080 \
+  -p 9122:22 -p 9123:23 -p 9180:80 \
   jarnis/honeypot:latest
 ```
 
@@ -279,7 +280,7 @@ Do **not** mount `docker.sock` into the honeypot. Do **not** run Watchtower in o
 `jarnis-honeypot-update` pulls Hub `latest`, then recreates only JARNIS honeypot containers whose digest changed (label `com.jarnis.honeypot=1` or image `jarnis/honeypot`). Several containers on one host (for example 9022/9023/9080 and 9122/9123/9180) are updated independently. Unrelated containers are never touched. Hub only — never GHCR.
 
 - **Carried over** from the old container: env (token), published ports (tcp/udp, host IP incl. IPv6; container ports the new image does not expose are handled under Image ports), volumes and bind mounts (ro/rw), network mode, labels (except `com.docker.compose.*`), log driver/options, explicitly set hostname/domainname (not with `--network host`/`container:`), `--dns`/`--dns-search`/`--dns-option`, `--add-host`.
-- **Image ports**: before the old container is stopped, each published container port is compared with the new image's `Config.ExposedPorts`. A port the image already exposes is kept, host port included. If every stale binding names the same container port and exactly one exposed port of the same protocol is unused, those bindings are rewritten onto that port and the host port stays. Any other mismatch (for example 9022/9023/9080 against 22/23/8080) aborts that container's update, leaves it running, and logs both port lists.
+- **Image ports**: before the old container is stopped, each published container port is compared with the new image's `Config.ExposedPorts`. A port the image already exposes is kept, host port included. `8080` and `8443` (images before December 2026) move to `80` and `443`, the host port stays. If every other stale binding names the same container port and exactly one exposed port of the same protocol is unused, those bindings are rewritten onto that port and the host port stays. Any other mismatch (for example 9022/9023/9080 against 22/23/80) aborts that container's update, leaves it running, and logs both port lists.
 - **Always reset to the hardened defaults**: `--restart unless-stopped`, `--memory 64m`, `--cpus 0.25`, `--pids-limit 64`, `--read-only`, `--cap-drop ALL`, `no-new-privileges`, `--tmpfs /tmp:size=8m,mode=1777`.
 - **Not carried over**: additional networks, network aliases/static IPs, user, entrypoint/command, workdir, sysctls, ulimits, devices, other tmpfs mounts. Containers whose mount paths or options contain whitespace (or `,`/`:` in paths) are skipped and left running unchanged.
 - A container without a mount on `/var/lib/jarnis-honeypot` gets a state volume (see [Multiple instances](#multiple-instances-on-one-host) for the name); a key found in an old writable container layer is copied over.
