@@ -101,6 +101,12 @@ func tokenFromEnv() string {
 	return strings.Trim(t, `"'`)
 }
 
+// codeFromEnv is the one-time portal code of the short docker run command.
+// HONEYPOT_TOKEN wins when both are set.
+func codeFromEnv() string {
+	return strings.Trim(strings.TrimSpace(os.Getenv("HONEYPOT_CODE")), `"'`)
+}
+
 func validToken(t string) bool {
 	return len(t) >= 20 && t != "${HONEYPOT_TOKEN}"
 }
@@ -158,6 +164,27 @@ func main() {
 	log.Printf("version %s", jarnis.ReportedVersion())
 
 	token := tokenFromEnv()
+	if code := codeFromEnv(); !validToken(token) && code != "" {
+		waitSince := time.Now()
+		beat := func() {
+			if err := health.TouchWaiting(health.Path(), time.Now(), waitSince); err != nil {
+				log.Printf("health heartbeat: %v", err)
+			}
+		}
+		beat()
+		cli := jarnis.NewWithOptions("https://jarnis.io/api", "", "", jarnis.Options{FallbackIP: fallbackIPFromEnv()})
+		got, err := cli.Enroll(code, jarnis.DefaultEnrollPath, func(d time.Duration) {
+			for ; d > 0; d -= 15 * time.Second {
+				beat()
+				time.Sleep(min(d, 15*time.Second))
+			}
+		})
+		if err != nil {
+			log.Printf("HONEYPOT_CODE not accepted: %v. Get a new command in the portal and recreate the container", err)
+		} else {
+			token = got
+		}
+	}
 	if !validToken(token) {
 		log.Printf("waiting for HONEYPOT_TOKEN (env only — not the start command)")
 		waitSince := time.Now()

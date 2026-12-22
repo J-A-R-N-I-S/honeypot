@@ -483,7 +483,8 @@ container_envfile() {
             NF>=1 && $1!="" { print }
           ' > "$tmp"
     chmod 600 "$tmp"
-    if ! grep -q '^HONEYPOT_TOKEN=' "$tmp" 2>/dev/null; then
+    # HONEYPOT_CODE: the sensor keeps its token on the state volume.
+    if ! grep -qE '^HONEYPOT_(TOKEN|CODE)=' "$tmp" 2>/dev/null; then
         log "skip $cname — no HONEYPOT_TOKEN in container env"
         return 2
     fi
