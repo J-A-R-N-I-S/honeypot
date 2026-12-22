@@ -600,6 +600,40 @@ func TestMatchingExposedPortsRecreateUnchanged(t *testing.T) {
 	}
 }
 
+// December 2026: the image moved from 8080/8443 to 80/443. A sensor with all
+// eleven ports has two stale ports, which the unique pairing cannot solve.
+func TestOldWebPortsMoveToRealPorts(t *testing.T) {
+	const exposed = "STUB_EXPOSED_PORTS=22/tcp,23/tcp,80/tcp,443/tcp,25/tcp,587/tcp"
+	cases := []struct {
+		name  string
+		ports string
+		want  []string
+	}{
+		{"both", "|9022|22/tcp\n|9080|8080/tcp\n|9443|8443/tcp\n|9025|25/tcp\n", []string{"9022:22/tcp", "9080:80/tcp", "9443:443/tcp", "9025:25/tcp"}},
+		{"http-only", "|22|22/tcp\n|23|23/tcp\n|80|8080/tcp\n", []string{"22:22/tcp", "23:23/tcp", "80:80/tcp"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newStubHost(t)
+			h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+			h.setFile("old1", "ports", tc.ports)
+			code, out := h.run(exposed)
+			if code != 0 || !strings.Contains(out, "recreated jarnis-honeypot") || !strings.Contains(out, "8080/tcp -> 80/tcp") {
+				t.Fatalf("code=%d\n%s", code, out)
+			}
+			args := h.soleCreateArgs()
+			for _, spec := range tc.want {
+				if !strings.Contains(args, "-p\n"+spec+"\n") {
+					t.Fatalf("missing %q in create args:\n%s", spec, args)
+				}
+			}
+			if strings.Contains(args, ":8080/tcp") || strings.Contains(args, ":8443/tcp") {
+				t.Fatalf("old container port kept:\n%s", args)
+			}
+		})
+	}
+}
+
 // Issue #45: 9022/9023/9080 versus 22/23/8080 has no unique pairing.
 // The old container stays; nothing is stopped or created.
 func TestAmbiguousExposedPortsKeepOldContainer(t *testing.T) {

@@ -57,8 +57,8 @@ CREATED=0
 BUSY_CSV=
 OURS=
 PORTS=
-DEFAULT_PORTS='9022:22 9023:23 9080:8080 9443:8443 9025:25 9587:587 9465:465 9143:143 9993:993 9110:110 9995:995'
-VPS_PORTS='22:22 23:23 80:8080 9443:8443 9025:25 9587:587 9465:465 9143:143 9993:993 9110:110 9995:995'
+DEFAULT_PORTS='9022:22 9023:23 9080:80 9443:443 9025:25 9587:587 9465:465 9143:143 9993:993 9110:110 9995:995'
+VPS_PORTS='22:22 23:23 80:80 443:443 25:25 587:587 465:465 143:143 993:993 110:110 995:995'
 PORT_FMT='{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{.HostPort}}:{{$p}}{{"\n"}}{{end}}{{end}}'
 ENV_FMT='{{range .Config.Env}}{{println .}}{{end}}'
 
@@ -133,8 +133,8 @@ Optionen:
   -h, --help                 diese Hilfe (keine Änderung)
   --yes, -y                  keine Rückfragen (Standard-Ports; belegte
                              Ports brechen ab)
-  --vps                      Host-Ports 22, 23 und 80 statt 9022, 9023
-                             und 9080. Die übrigen Ports bleiben.
+  --vps                      die üblichen Host-Ports (22, 23, 80, 443
+                             und die Mail-Ports) statt 9022 usw.
                              Port 22 kollidiert mit sshd.
   --ports LISTE              Host:Container, Komma oder Leerzeichen
                              (alle elf Container-Ports genau einmal)
@@ -148,9 +148,10 @@ Optionen:
                              Nein verbraucht den Code nicht.
                              Der Code geht auch ohne die Option.
                              Ohne --vps und --ports nimmt das Skript
-                             22, 23 und 80, wo sie frei sind, sonst
-                             9022, 9023 und 9080. Ein bestehender
-                             Sensor behält seine Ports.
+                             die üblichen Ports (22, 23, 80, 443,
+                             Mail), wo sie frei sind, sonst 9022,
+                             9080 usw. Ein bestehender Sensor behält
+                             seine Ports.
   --no-docker-install        Docker nicht automatisch installieren
                              (Rückfrage, oder Abbruch mit --yes)
   --token-file DATEI         Token aus der ersten Zeile einer Datei
@@ -191,8 +192,8 @@ The script ends with exactly one line: success or failure.
 Options:
   -h, --help                 show this help (no changes)
   --yes, -y                  no questions (default ports; busy ports stop)
-  --vps                      host ports 22, 23 and 80 instead of 9022,
-                             9023 and 9080. The other ports stay.
+  --vps                      the usual host ports (22, 23, 80, 443 and
+                             the mail ports) instead of 9022 etc.
                              Port 22 collides with sshd.
   --ports LIST               host:container pairs, commas or spaces
                              (each of the eleven container ports once)
@@ -206,9 +207,9 @@ Options:
                              the code.
                              The code also works without the option.
                              Without --vps and --ports the script takes
-                             22, 23 and 80 where they are free, else
-                             9022, 9023 and 9080. An existing sensor
-                             keeps its ports.
+                             the usual ports (22, 23, 80, 443, mail)
+                             where they are free, else 9022, 9080 etc.
+                             An existing sensor keeps its ports.
   --no-docker-install        do not install Docker automatically
                              (ask, or stop when --yes is set)
   --token-file FILE          token from the first line of a file
@@ -370,9 +371,9 @@ msg_ports_enter() {
 
 msg_bad_ports() {
     if [ "$LANG_CODE" = de ]; then
-        printf '%s' 'Fehler: Die Portliste ist ungültig. Erwartet werden elf Zuordnungen Host:Container für die Container-Ports 22, 23, 8080, 8443, 25, 587, 465, 143, 993, 110 und 995, jeder Host-Port genau einmal. Siehe --help.'
+        printf '%s' 'Fehler: Die Portliste ist ungültig. Erwartet werden elf Zuordnungen Host:Container für die Container-Ports 22, 23, 80, 443, 25, 587, 465, 143, 993, 110 und 995, jeder Host-Port genau einmal. Siehe --help.'
     else
-        printf '%s' 'Error: The port list is invalid. Eleven host:container pairs are required, for container ports 22, 23, 8080, 8443, 25, 587, 465, 143, 993, 110 and 995, each host port once. See --help.'
+        printf '%s' 'Error: The port list is invalid. Eleven host:container pairs are required, for container ports 22, 23, 80, 443, 25, 587, 465, 143, 993, 110 and 995, each host port once. See --help.'
     fi
 }
 
@@ -506,9 +507,9 @@ msg_busy() {
 
 msg_busy_choose() {
     if [ "$LANG_CODE" = de ]; then
-        printf 'Diese Host-Ports sind belegt: %s. sshd und die Firewall wurden nicht verändert. Bitte [V]PS-Ports wählen (22, 23 und 80 statt 9022, 9023 und 9080; Port 22 kollidiert mit sshd) oder eine [n]eue Liste eingeben.' "$1"
+        printf 'Diese Host-Ports sind belegt: %s. sshd und die Firewall wurden nicht verändert. Bitte [V]PS-Ports wählen (22, 23, 80, 443 und Mail statt 9022, 9023, 9080 usw.; Port 22 kollidiert mit sshd) oder eine [n]eue Liste eingeben.' "$1"
     else
-        printf 'These host ports are in use: %s. sshd and the firewall were not changed. Choose [V]PS ports (22, 23 and 80 instead of 9022, 9023 and 9080; port 22 collides with sshd) or enter a [n]ew list.' "$1"
+        printf 'These host ports are in use: %s. sshd and the firewall were not changed. Choose [V]PS ports (22, 23, 80, 443 and mail instead of 9022, 9023, 9080 etc.; port 22 collides with sshd) or enter a [n]ew list.' "$1"
     fi
 }
 
@@ -769,7 +770,7 @@ validate_ports() {
     if [ "$_n" -ne 11 ]; then
         result 1 "$(msg_bad_ports)"
     fi
-    for _need in 22 23 8080 8443 25 587 465 143 993 110 995; do
+    for _need in 22 23 80 443 25 587 465 143 993 110 995; do
         case "$_ctns" in
             *" $_need "*) ;;
             *) result 1 "$(msg_bad_ports)" ;;
@@ -1252,12 +1253,13 @@ maybe_reprompt_busy_defaults() {
 }
 
 # With an install code from the portal and no port option, pick the ports
-# without a question: the real ports 22, 23 and 80 where the host has them
-# free, else 9022, 9023 and 9080. An existing sensor keeps its ports,
-# unless it is an old one that publishes fewer than all eleven.
+# without a question: the usual port of each service where the host has it
+# free, else the 9xxx port. An existing sensor keeps its host ports, unless
+# it is an old one that publishes fewer than all eleven. Images before
+# December 2026 used 8080 and 8443 inside the container.
 auto_ports() {
     if [ "$EXISTED" = 1 ]; then
-        _keep=$(docker inspect --format "$PORT_FMT" "$NAME" 2>/dev/null | sed 's|/.*$||' | tr '\n' ' ')
+        _keep=$(docker inspect --format "$PORT_FMT" "$NAME" 2>/dev/null | sed -e 's|/.*$||' -e 's|:8080$|:80|' -e 's|:8443$|:443|' | tr '\n' ' ')
         _keep=$(trim "$_keep")
         _count=0
         for _pair in $_keep; do
@@ -1269,15 +1271,18 @@ auto_ports() {
         fi
     fi
     _picked=
-    for _try in 22:22:9022 23:23:9023 80:8080:9080; do
-        _fallback=${_try##*:}
-        PORTS=${_try%:*}
+    for _try in $VPS_PORTS; do
+        PORTS=$_try
         if ! ports_free; then
-            PORTS="$_fallback:${PORTS#*:}"
+            for _pair in $DEFAULT_PORTS; do
+                if [ "${_pair#*:}" = "${_try#*:}" ]; then
+                    PORTS=$_pair
+                fi
+            done
         fi
         _picked="$_picked $PORTS"
     done
-    PORTS="${_picked# } ${VPS_PORTS#22:22 23:23 80:8080 }"
+    PORTS=${_picked# }
     BUSY_CSV=
 }
 

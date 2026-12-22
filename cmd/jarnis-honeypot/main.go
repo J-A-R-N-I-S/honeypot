@@ -47,7 +47,7 @@ func startExtras(listeners *health.Tracker, report func(queue.Event), designs fu
 	}
 	var extras []extraServer
 	if tlsCfg != nil {
-		extras = append(extras, extraServer{"https", &httpserv.Server{WrapListener: listeners.Wrap("https"), Addr: ":" + strconv.Itoa(envInt("HTTPS_CONTAINER_PORT", 8443)), Designs: designs, Mode: mode, Report: report, TLS: tlsCfg}})
+		extras = append(extras, extraServer{"https", &httpserv.Server{WrapListener: listeners.Wrap("https"), Addr: ":" + strconv.Itoa(envInt("HTTPS_CONTAINER_PORT", 443)), Designs: designs, Mode: mode, Report: report, TLS: tlsCfg}})
 	}
 	if !strings.EqualFold(strings.TrimSpace(os.Getenv("MAIL_SERVICES")), "off") {
 		mail := []struct {
@@ -202,7 +202,7 @@ func main() {
 
 	sshPort := envInt("SSH_CONTAINER_PORT", 22)
 	telPort := envInt("TELNET_CONTAINER_PORT", 23)
-	httpPort := envInt("HTTP_CONTAINER_PORT", 8080)
+	httpPort := envInt("HTTP_CONTAINER_PORT", 80)
 
 	cli := jarnis.NewWithOptions("https://jarnis.io/api", "", token, jarnis.Options{FallbackIP: fallbackIPFromEnv()})
 	q := queue.New(500)
