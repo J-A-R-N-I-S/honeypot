@@ -2073,3 +2073,58 @@ func TestInstallCodeScriptPinsHTTPS(t *testing.T) {
 		t.Fatal("FAIL: installer disables TLS verification or enables xtrace")
 	}
 }
+
+func TestInstallCodePicksPorts(t *testing.T) {
+	cases := []struct {
+		name string
+		busy string
+		want []string
+	}{
+		{"free", "", []string{"22:22", "23:23", "80:8080", "9443:8443"}},
+		{"sshd", "22", []string{"9022:22", "23:23", "80:8080", "9443:8443"}},
+		{"all-busy", "22,23,80", []string{"9022:22", "9023:23", "9080:8080", "9443:8443"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newInstallHost(t)
+			rawURL, ca, reqs := newRedeemServer(t, "200")
+			env := append(redeemEnv(rawURL, ca), "STUB_BUSY_PORTS="+tc.busy)
+			code, stdout, stderr := h.run("sh", "", "", []string{"--lang", "en", installCode}, env, false)
+			h.assertSecretsHidden(stdout, stderr, installCode, installTokenA)
+			if code != 0 {
+				t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+			}
+			assertRedeemRequest(t, reqs, installCode)
+			runs := h.runArgs("run")
+			if len(runs) != 1 {
+				t.Fatalf("FAIL: %d docker run calls, want 1", len(runs))
+			}
+			args := " " + strings.Join(runs[0], " ") + " "
+			for _, p := range tc.want {
+				if !strings.Contains(args, " -p "+p+" ") {
+					t.Fatalf("FAIL: port %s missing: %s", p, args)
+				}
+			}
+			if n := strings.Count(args, " -p "); n != 11 {
+				t.Fatalf("FAIL: %d ports published, want 11", n)
+			}
+		})
+	}
+}
+
+func TestInstallCodeKeepsExistingPorts(t *testing.T) {
+	h := newInstallHost(t)
+	code, stdout, stderr := h.run("sh", installTokenA, "", []string{"--yes"}, nil, false)
+	if code != 0 {
+		t.Fatalf("first install: code=%d\n%s\n%s", code, stdout, stderr)
+	}
+	rawURL, ca, _ := newRedeemServer(t, "200")
+	code, stdout, stderr = h.run("sh", "", "", []string{"--yes", "--replace", installCode}, redeemEnv(rawURL, ca), false)
+	if code != 0 {
+		t.Fatalf("code=%d\n%s\n%s", code, stdout, stderr)
+	}
+	line := oneLine(t, stdout, "Success:")
+	if !strings.Contains(line, "9022") || !strings.Contains(line, "9080") {
+		t.Fatalf("FAIL: existing ports were not kept: %s", line)
+	}
+}

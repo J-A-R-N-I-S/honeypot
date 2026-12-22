@@ -49,7 +49,13 @@ sha256sum -c SHA256SUMS
 sh jarnis-honeypot-install.sh
 ```
 
-From a clone, `sh scripts/jarnis-honeypot-install.sh` is the same script. With no `--ports` and no `--vps` it publishes the standard ports without asking: 9022:22, 9023:23, 9080:8080, 9443:8443, 9025:25, 9587:587, 9465:465, 9143:143, 9993:993, 9110:110, 9995:995. `--vps` selects 22:22, 23:23 and 80:8080 instead of 9022, 9023 and 9080; the other eight ports stay. Port 22 collides with sshd. Move sshd first (change the port in `sshd_config`, open the firewall for the new port, reload sshd, test the new connection, and only then close the old one). If port 22 is already in use, the installer stops and starts nothing. If the standard ports are in use, it prints them and, on a terminal, asks for the VPS set or a new list; without a terminal it stops and lists the busy ports. It never changes sshd, `sshd_config`, or the firewall.
+With a portal code the short form is one line. The code can be passed without an option, and the script then picks the ports itself: 22, 23 and 80 where the host has them free, else 9022, 9023 and 9080. An existing sensor keeps its ports. `--vps` and `--ports` still override this.
+
+```sh
+curl -fsSL https://jarnis.io/guides/jarnis-honeypot-install.sh | sudo sh -s -- hpi_…
+```
+
+From a clone, `sh scripts/jarnis-honeypot-install.sh` is the same script. Without an install code and with no `--ports` and no `--vps` it publishes the standard ports without asking: 9022:22, 9023:23, 9080:8080, 9443:8443, 9025:25, 9587:587, 9465:465, 9143:143, 9993:993, 9110:110, 9995:995. `--vps` selects 22:22, 23:23 and 80:8080 instead of 9022, 9023 and 9080; the other eight ports stay. Port 22 collides with sshd. Move sshd first (change the port in `sshd_config`, open the firewall for the new port, reload sshd, test the new connection, and only then close the old one). If port 22 is already in use, the installer stops and starts nothing. If the standard ports are in use, it prints them and, on a terminal, asks for the VPS set or a new list; without a terminal it stops and lists the busy ports. It never changes sshd, `sshd_config`, or the firewall.
 
 If Docker is missing, the installer runs the official script from `https://get.docker.com` without asking, and says so in one line. `--no-docker-install` restores the previous question, or a stop when there is no terminal or `--yes` is set. A failed install stops with an error and does not start a container.
 
