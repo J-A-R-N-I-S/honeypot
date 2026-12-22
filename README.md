@@ -302,7 +302,7 @@ for f in jarnis-honeypot-update.sh jarnis-honeypot-update.service jarnis-honeypo
   curl -fsSL "https://jarnis.io/guides/$f" -o "$f"
 done
 cat > SHA256SUMS <<'EOF'
-53d3306a7381b36287cc591794c976bfc07282e37d368c912a6297efe135ee6f  jarnis-honeypot-update.sh
+ee517f6d23677d1761fc0a52ca712fbf0f4001f575a2b3d23b631cd3f168420d  jarnis-honeypot-update.sh
 d3d16961a46f16b432bd5f58e29a3f1bc50225e0a2ebb166a7c0bde73da56baa  jarnis-honeypot-update.service
 04453fcb41355927022705b881f0ad145750f10cd3d8b4fb28103d8166e4e03c  jarnis-honeypot-update.timer
 EOF
