@@ -1259,8 +1259,11 @@ auto_ports() {
     if [ "$EXISTED" = 1 ]; then
         _keep=$(docker inspect --format "$PORT_FMT" "$NAME" 2>/dev/null | sed 's|/.*$||' | tr '\n' ' ')
         _keep=$(trim "$_keep")
-        # shellcheck disable=SC2086
-        if [ "$(printf '%s\n' $_keep | wc -l)" -eq 11 ]; then
+        _count=0
+        for _pair in $_keep; do
+            _count=$((_count + 1))
+        done
+        if [ "$_count" -eq 11 ]; then
             PORTS=$_keep
             return 0
         fi
