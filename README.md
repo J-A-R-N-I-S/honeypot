@@ -95,7 +95,7 @@ docker run -d --name jarnis-honeypot --restart unless-stopped \
 
 Leave the start command empty. The image entrypoint is `/jarnis-honeypot`.
 
-### Docker (GHCR — CI artifact only, not customer SoT)
+### Docker (GHCR — CI publish and release pointer)
 
 ```bash
 docker pull ghcr.io/j-a-r-n-i-s/honeypot:latest
