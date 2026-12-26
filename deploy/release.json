@@ -1,12 +1,12 @@
 {
-  "version": "b28f1d291c32",
+  "version": "a5aa8d4225d3",
   "tags": [
-    "b28f1d291c32",
+    "a5aa8d4225d3",
     "v1.0-hostinger",
     "v1.0"
   ],
   "source": "ghcr",
   "image": "ghcr.io/j-a-r-n-i-s/honeypot:latest",
-  "commit": "b28f1d291c326f76a4f3a598e3176ba579aa4b67",
-  "updated_at": "2026-12-26T07:50:28Z"
+  "commit": "a5aa8d4225d3431476546e0d8b965fdb942f1bba",
+  "updated_at": "2026-12-26T17:15:40Z"
 }
