@@ -29,7 +29,7 @@ Live sensor uses ~6 MB RAM. A 64 MB limit leaves room for other services without
 The named volume `jarnis-honeypot-state` holds the SSH host key (`/var/lib/jarnis-honeypot/ssh_host_ecdsa`) and the last good config (`config.json`, see [Startup and offline behaviour](#startup-and-offline-behaviour)). Without it the key is regenerated on every recreate (the root filesystem is read-only), and a changing fingerprint is an easy honeypot tell. Keep the volume when you recreate or update the container. With compose the volume name can be overridden with `HONEYPOT_VOLUME` (in `.env` or the environment). The default is still `jarnis-honeypot-state`, so existing installs keep their volume; set it only for a second instance or to reuse an existing volume under another name, e.g. `HONEYPOT_VOLUME=jarnis-honeypot-state-b docker compose -p hp-b up -d`.
 
 3. Check: `ssh user@HOST` fails, `curl http://HOST/` shows the login page, the attempt appears on the dashboard.
-4. Install the host auto-update timer (the container cannot pull Hub). See [Auto-update](#auto-update-docker-hub) or https://jarnis.io/guides/honeypot-auto-update.html
+4. Install the host auto-update timer (the container cannot pull images itself). See [Auto-update](#auto-update-ghcr-default-docker-hub-still-allowed) or https://jarnis.io/guides/honeypot-auto-update.html
 
 Short form with the one-time code from the portal (valid for 30 minutes, works once). The sensor exchanges it for its token on the first start and keeps the token on the state volume (`enroll.json`, mode 0600), so keep the volume:
 
