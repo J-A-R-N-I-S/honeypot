@@ -342,3 +342,21 @@ func TestHitsMapPrunesExpiredSourceIPs(t *testing.T) {
 		t.Fatalf("expected only the fresh IP to remain, got keys=%d", len(tr.hits))
 	}
 }
+
+// Under a sustained flood of new source IPs the map stays bounded by the
+// traffic of at most two windows.
+func TestHitsMapBoundedUnderSustainedFlood(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	tr := NewWithClock(func() time.Time { return now })
+	const perSecond = 5
+	limit := 2 * perSecond * int(ScanWindow/time.Second)
+	for s := 0; s < 600; s++ {
+		for i := 0; i < perSecond; i++ {
+			tr.Observe(queue.Event{Service: "ssh", SourceIP: fmt.Sprintf("canary-%d-%d", s, i), EventType: "login_attempt"})
+		}
+		if len(tr.hits) > limit {
+			t.Fatalf("after %ds: len(hits)=%d, want <= %d", s, len(tr.hits), limit)
+		}
+		now = now.Add(time.Second)
+	}
+}

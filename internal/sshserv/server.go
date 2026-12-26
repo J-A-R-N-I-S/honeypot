@@ -19,7 +19,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/j-a-r-n-i-s/honeypot/internal/jarnis"
 	"github.com/j-a-r-n-i-s/honeypot/internal/netaddr"
@@ -190,8 +189,8 @@ func (s *Server) handle(nc net.Conn, signer ssh.Signer) {
 		PasswordCallback: func(conn ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
 			sawPassword = true
 			// Match HTTP: credentials clipped to 200 before queue/report; log user to 64.
-			user := clip(conn.User(), 200)
-			passStr := clip(string(pass), 200)
+			user := queue.Clip(conn.User(), 200)
+			password := queue.Clip(string(pass), 200)
 			ver := string(conn.ClientVersion())
 			if ver == "" {
 				ver = ident
@@ -200,7 +199,7 @@ func (s *Server) handle(nc net.Conn, signer ssh.Signer) {
 				s.Report(queue.Event{
 					Service:    "ssh",
 					Username:   user,
-					Password:   passStr,
+					Password:   password,
 					SourceIP:   src,
 					SourcePort: sport,
 					SessionID:  fmt.Sprintf("%x", conn.SessionID()),
@@ -211,7 +210,7 @@ func (s *Server) handle(nc net.Conn, signer ssh.Signer) {
 					},
 				})
 			}
-			jarnis.Logf("ssh capture %s user=%q (denied)", src, clip(user, 64))
+			jarnis.Logf("ssh capture %s user=%q (denied)", src, queue.Clip(user, 64))
 			return nil, fmt.Errorf("permission denied")
 		},
 		PublicKeyCallback: rejectKey,
@@ -239,7 +238,7 @@ func (s *Server) handle(nc net.Conn, signer ssh.Signer) {
 		ident = v
 	}
 	// If we ever got here, a future bug granted auth. Tear down immediately.
-	log.Printf("ssh unexpected authenticated conn from %s user=%q — closing", src, conn.User())
+	log.Printf("ssh unexpected authenticated conn from %s user=%q — closing", src, queue.Clip(conn.User(), 64))
 	_ = conn.Close()
 	go ssh.DiscardRequests(reqs)
 	for ch := range chans {
@@ -277,19 +276,6 @@ func peekSSHIdent(br *bufio.Reader) string {
 
 func rejectKey(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
 	return nil, fmt.Errorf("permission denied")
-}
-
-// clip trims s and limits it to at most n bytes without splitting a UTF-8 rune
-// (same algorithm as httpserv.clip / mailserv.clip).
-func clip(s string, n int) string {
-	s = strings.TrimSpace(s)
-	if n <= 0 || len(s) <= n {
-		return s
-	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
 }
 
 // loadOrCreateHostKey returns the persisted host key or creates one. It never

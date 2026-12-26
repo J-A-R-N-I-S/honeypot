@@ -258,7 +258,7 @@ The host updater follows the same rule when it has to add a volume: `jarnis-hone
 - Password and public-key auth are **always denied**. No shell, no TTY, no HTTP cookie.
 - Captured credentials are sent to JARNIS over TLS only. They are not written to stdout.
 - Source IP is the TCP peer — `X-Forwarded-For` is ignored.
-- At most 64 concurrent SSH/Telnet/HTTP/HTTPS sessions; extra connections are dropped.
+- At most 64 concurrent connections each for SSH, Telnet, HTTP and HTTPS; extra connections are dropped.
 - Control-plane client follows **no** HTTP redirects and uses no HTTP proxy.
 
 Report issues via GitHub Security Advisories on this repository.

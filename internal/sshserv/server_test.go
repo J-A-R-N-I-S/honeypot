@@ -297,30 +297,30 @@ func TestSSHClipsOversizeCredentials(t *testing.T) {
 		t.Fatalf("eventType %q", ev.EventType)
 	}
 	if ev.Username == longUser || len(ev.Username) > wantQueue {
-		t.Fatalf("H8 queue username not clipped: len=%d (full=%d)", len(ev.Username), len(longUser))
+		t.Errorf("H8 queue username not clipped: len=%d (full=%d)", len(ev.Username), len(longUser))
 	}
 	if ev.Password == longPass || len(ev.Password) > wantQueue {
-		t.Fatalf("H8 queue password not clipped: len=%d (full=%d)", len(ev.Password), len(longPass))
+		t.Errorf("H8 queue password not clipped: len=%d (full=%d)", len(ev.Password), len(longPass))
 	}
 	if !utf8.ValidString(ev.Username) {
-		t.Fatalf("H8 username clip split a UTF-8 sequence: %q", ev.Username)
+		t.Errorf("H8 username clip split a UTF-8 sequence: %q", ev.Username)
 	}
 	if !utf8.ValidString(ev.Password) {
-		t.Fatalf("H8 password clip split a UTF-8 sequence: %q", ev.Password)
+		t.Errorf("H8 password clip split a UTF-8 sequence: %q", ev.Password)
 	}
 	out := logBuf.String()
 	if !strings.Contains(out, "ssh capture") {
 		t.Fatalf("missing ssh capture log: %q", out)
 	}
 	if strings.Contains(out, longUser) {
-		t.Fatalf("H8 log contains full username (%d bytes)", len(longUser))
+		t.Errorf("H8 log contains full username (%d bytes)", len(longUser))
 	}
-	if strings.Contains(out, longPass) {
-		t.Fatalf("H8 log must never contain the password")
+	if strings.Contains(out, "PPPPPPPP") {
+		t.Errorf("H8 log must never contain the password")
 	}
 	logged := sshLoggedUser(t, out)
 	if utf8.RuneCountInString(logged) > wantLogUser {
-		t.Fatalf("H8 log user has %d runes, want <= %d", utf8.RuneCountInString(logged), wantLogUser)
+		t.Errorf("H8 log user has %d runes, want <= %d", utf8.RuneCountInString(logged), wantLogUser)
 	}
 	if !utf8.ValidString(logged) {
 		t.Fatalf("H8 log user is not valid UTF-8: %q", logged)

@@ -2,8 +2,10 @@ package queue
 
 import (
 	"log"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // dropLogInterval bounds how often an exhausted-retry discard is logged.
@@ -24,6 +26,22 @@ type Event struct {
 	Raw        map[string]any
 	Tries      int
 	NextTry    time.Time
+}
+
+// Clip trims s and limits it to at most n bytes without splitting a UTF-8
+// character. It backs up at most one character, so input that is not UTF-8 is
+// cut at n instead of shrinking to nothing.
+func Clip(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= n {
+		return s
+	}
+	for i := n; i > 0 && i > n-utf8.UTFMax; i-- {
+		if utf8.RuneStart(s[i]) {
+			return s[:i]
+		}
+	}
+	return s[:n]
 }
 
 // Queue keeps a bounded in-memory backlog if the control plane is down.
