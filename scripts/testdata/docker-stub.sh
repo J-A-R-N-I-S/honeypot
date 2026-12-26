@@ -181,7 +181,10 @@ case "$cmd" in
                 ;;
             '{{.State.Running}} {{.RestartCount}}') echo "$(cat "$d/running") 0" ;;
             *com.jarnis.honeypot*) sed -n 's/^com\.jarnis\.honeypot=//p' "$d/labels" ;;
-            '{{.Config.Image}}') echo "other/image:latest" ;;
+            '{{.Config.Image}}')
+                if [ -f "$d/config_image" ]; then cat "$d/config_image"
+                else echo "other/image:latest"; fi
+                ;;
             *PortBindings*)
                 if [ -f "$d/ports" ]; then cat "$d/ports"; else echo "|2222|22/tcp"; fi
                 ;;
