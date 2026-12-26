@@ -1,11 +1,13 @@
 #!/bin/sh
 # Host-side updater for JARNIS honeypot containers.
-# Pulls Docker Hub jarnis/honeypot:latest and recreates only matching
-# containers whose image digest changed. Runs on the VPS — never inside
-# the honeypot (no docker.sock in the image, not Watchtower).
+# Pulls ghcr.io/j-a-r-n-i-s/honeypot:latest (default) or Hub
+# jarnis/honeypot and recreates only matching containers whose image
+# digest changed. Runs on the VPS — never inside the honeypot (no
+# docker.sock in the image, not Watchtower).
 #
 # Discover: label com.jarnis.honeypot=1, or Config.Image is Hub
-# jarnis/honeypot[:tag]. Never GHCR. Never unrelated containers.
+# jarnis/honeypot[:tag|@digest] or GHCR ghcr.io/j-a-r-n-i-s/honeypot
+# [:tag|@digest] (exact repository; never unrelated containers).
 # Multiple containers on one host are updated independently.
 #
 # Carried over from the old container (docker inspect):
@@ -84,7 +86,7 @@
 #          rm -f /etc/cron.d/jarnis-honeypot-update
 #
 # Optional /etc/jarnis-honeypot-update.conf:
-#   IMAGE=jarnis/honeypot:latest
+#   IMAGE=ghcr.io/j-a-r-n-i-s/honeypot:latest
 #   NAME=jarnis-honeypot          # optional: only this container
 #   ENV_FILE=/root/jarnis-honeypot.env  # used only when NAME is set
 #   HEALTH_WAIT=8                 # seconds the new container must stay up (min 3)
@@ -110,8 +112,9 @@ usage() {
     cat <<'EOF'
 Usage: jarnis-honeypot-update [options]
 
-Pull Docker Hub jarnis/honeypot:latest and recreate matching containers
-whose image digest changed. Unrelated containers are never touched.
+Pull ghcr.io/j-a-r-n-i-s/honeypot:latest (default) or an allowed Hub
+image and recreate matching containers whose image digest changed.
+Unrelated containers are never touched.
 
 Options:
   -h, --help     Show this help and exit (no Docker or network action)
@@ -171,7 +174,7 @@ if [ -f "$CONF" ]; then
     # shellcheck disable=SC1090
     . "$CONF"
 fi
-IMAGE=${IMAGE:-jarnis/honeypot:latest}
+IMAGE=${IMAGE:-ghcr.io/j-a-r-n-i-s/honeypot:latest}
 NAME=${NAME:-}
 ENV_FILE=${ENV_FILE:-/root/jarnis-honeypot.env}
 HEALTH_WAIT=${HEALTH_WAIT:-8}
@@ -447,13 +450,21 @@ on_signal() {
 trap cleanup EXIT
 trap on_signal HUP INT TERM
 
-hub_image() {
+# Exact repository match for Hub jarnis/honeypot and GHCR
+# ghcr.io/j-a-r-n-i-s/honeypot (optional docker.io/ prefix on Hub).
+# Tag (:…) or digest (@…) only — no substring/wildcard that would
+# accept honeypot-fake / honeypot-evil.
+allowed_image() {
     img=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
     case "$img" in
-        *ghcr.io*) return 1 ;;
-        jarnis/honeypot|jarnis/honeypot:*|jarnis/honeypot@*|docker.io/jarnis/honeypot|docker.io/jarnis/honeypot:*|docker.io/jarnis/honeypot@*) return 0 ;;
+        jarnis/honeypot|jarnis/honeypot:*|jarnis/honeypot@*|docker.io/jarnis/honeypot|docker.io/jarnis/honeypot:*|docker.io/jarnis/honeypot@*|ghcr.io/j-a-r-n-i-s/honeypot|ghcr.io/j-a-r-n-i-s/honeypot:*|ghcr.io/j-a-r-n-i-s/honeypot@*) return 0 ;;
     esac
     return 1
+}
+
+# Backward-compatible name: Hub or GHCR inventory images count as JARNIS.
+hub_image() {
+    allowed_image "$1"
 }
 
 is_jarnis_honeypot() {
@@ -946,13 +957,11 @@ if ! command -v docker >/dev/null 2>&1; then
     exit 1
 fi
 
-case "$IMAGE" in
-    *ghcr.io*)
-        RUN_RESULT="IMAGE not Docker Hub"
-        log "IMAGE must be Docker Hub jarnis/honeypot (got $IMAGE)"
-        exit 1
-        ;;
-esac
+if ! allowed_image "$IMAGE"; then
+    RUN_RESULT="IMAGE not allowed"
+    log "IMAGE must be jarnis/honeypot (Docker Hub) or ghcr.io/j-a-r-n-i-s/honeypot (got $IMAGE)"
+    exit 1
+fi
 
 # One run at a time (timer and manual run). Default lock in /run (root-owned
 # 0755, same path under systemd and manually); not /tmp (the unit uses

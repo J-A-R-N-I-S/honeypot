@@ -80,7 +80,7 @@ func (h *stubHost) run(extraEnv ...string) (int, string) {
 	cmd.Env = append([]string{
 		"PATH=" + h.bin + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"STUB_STATE=" + h.state,
-		"STUB_IMAGE=jarnis/honeypot:latest",
+		"STUB_IMAGE=ghcr.io/j-a-r-n-i-s/honeypot:latest",
 		"STUB_NEW_ID=sha256:new",
 		"LOCK_FILE=" + filepath.Join(h.state, "lock"),
 		"TMPDIR=" + h.state,

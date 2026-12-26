@@ -29,7 +29,7 @@ Live sensor uses ~6 MB RAM. A 64 MB limit leaves room for other services without
 The named volume `jarnis-honeypot-state` holds the SSH host key (`/var/lib/jarnis-honeypot/ssh_host_ecdsa`) and the last good config (`config.json`, see [Startup and offline behaviour](#startup-and-offline-behaviour)). Without it the key is regenerated on every recreate (the root filesystem is read-only), and a changing fingerprint is an easy honeypot tell. Keep the volume when you recreate or update the container. With compose the volume name can be overridden with `HONEYPOT_VOLUME` (in `.env` or the environment). The default is still `jarnis-honeypot-state`, so existing installs keep their volume; set it only for a second instance or to reuse an existing volume under another name, e.g. `HONEYPOT_VOLUME=jarnis-honeypot-state-b docker compose -p hp-b up -d`.
 
 3. Check: `ssh user@HOST` fails, `curl http://HOST/` shows the login page, the attempt appears on the dashboard.
-4. Install the host auto-update timer (the container cannot pull Hub). See [Auto-update](#auto-update-docker-hub) or https://jarnis.io/guides/honeypot-auto-update.html
+4. Install the host auto-update timer (the container cannot pull images itself). See [Auto-update](#auto-update-ghcr-default-docker-hub-still-allowed) or https://jarnis.io/guides/honeypot-auto-update.html
 
 Short form with the one-time code from the portal (valid for 30 minutes, works once). The sensor exchanges it for its token on the first start and keeps the token on the state volume (`enroll.json`, mode 0600), so keep the volume:
 
@@ -269,15 +269,15 @@ Report issues via GitHub Security Advisories on this repository.
 
 After each successful Hub publish, CI updates [`deploy/release.json`](deploy/release.json) with the 12-char build id baked into the image (`VERSION=$GITHUB_SHA`). The JARNIS website reads this file so **SENSOR VERALTET** tracks Docker Hub, not a stale GHCR `/etc` pin. That same id is sent as `version` on every config poll (query) and credential check-in (JSON body); a binary built without it sends `dev`.
 
-## Auto-update (Docker Hub)
+## Auto-update (GHCR default, Docker Hub still allowed)
 
-Customer images are published to **Docker Hub** (`jarnis/honeypot:latest`) by CI when repository secrets are set. GHCR builds remain an internal CI artifact.
+Customer images are published to **GHCR** (`ghcr.io/j-a-r-n-i-s/honeypot:latest`) and, when repository secrets are set, also to **Docker Hub** (`jarnis/honeypot:latest`). The host updater defaults to GHCR; Hub remains an allowed `IMAGE`.
 
-The sensor cannot pull Hub itself: it is `--read-only`, has no `docker.sock`, and drops all capabilities. **SENSOR OUTDATED** in the app is UI-only. The host timer is part of a **normal install**. Public guide: https://jarnis.io/guides/honeypot-auto-update.html
+The sensor cannot pull a registry itself: it is `--read-only`, has no `docker.sock`, and drops all capabilities. **SENSOR OUTDATED** in the app is UI-only. The host timer is part of a **normal install**. Public guide: https://jarnis.io/guides/honeypot-auto-update.html
 
 Do **not** mount `docker.sock` into the honeypot. Do **not** run Watchtower in or next to this image.
 
-`jarnis-honeypot-update` pulls Hub `latest`, then recreates only JARNIS honeypot containers whose digest changed (label `com.jarnis.honeypot=1` or image `jarnis/honeypot`). Several containers on one host (for example 9022/9023/9080 and 9122/9123/9180) are updated independently. Unrelated containers are never touched. Hub only — never GHCR.
+`jarnis-honeypot-update` pulls `ghcr.io/j-a-r-n-i-s/honeypot:latest` by default (or an allowed Hub/GHCR `IMAGE`), then recreates only JARNIS honeypot containers whose digest changed (label `com.jarnis.honeypot=1`, or Config.Image `jarnis/honeypot` / `ghcr.io/j-a-r-n-i-s/honeypot`). Several containers on one host (for example 9022/9023/9080 and 9122/9123/9180) are updated independently. Unrelated containers are never touched. Existing Hub sensors are recognized and recreated onto the configured image without dropping the state volume or host-key mount.
 
 - **Carried over** from the old container: env (token), published ports (tcp/udp, host IP incl. IPv6; container ports the new image does not expose are handled under Image ports), volumes and bind mounts (ro/rw), network mode, labels (except `com.docker.compose.*`), log driver/options, explicitly set hostname/domainname (not with `--network host`/`container:`), `--dns`/`--dns-search`/`--dns-option`, `--add-host`.
 - **Image ports**: before the old container is stopped, each published container port is compared with the new image's `Config.ExposedPorts`. A port the image already exposes is kept, host port included. `8080` and `8443` (images before December 2026) move to `80` and `443`, the host port stays. If every other stale binding names the same container port and exactly one exposed port of the same protocol is unused, those bindings are rewritten onto that port and the host port stays. Any other mismatch (for example 9022/9023/9080 against 22/23/80) aborts that container's update, leaves it running, and logs both port lists.
@@ -302,7 +302,7 @@ for f in jarnis-honeypot-update.sh jarnis-honeypot-update.service jarnis-honeypo
   curl -fsSL "https://jarnis.io/guides/$f" -o "$f"
 done
 cat > SHA256SUMS <<'EOF'
-ee517f6d23677d1761fc0a52ca712fbf0f4001f575a2b3d23b631cd3f168420d  jarnis-honeypot-update.sh
+b8d0782b11b9181f47eba92a3693e330e8ec42e62086066e3996da11821fef89  jarnis-honeypot-update.sh
 d3d16961a46f16b432bd5f58e29a3f1bc50225e0a2ebb166a7c0bde73da56baa  jarnis-honeypot-update.service
 04453fcb41355927022705b881f0ad145750f10cd3d8b4fb28103d8166e4e03c  jarnis-honeypot-update.timer
 EOF
@@ -332,7 +332,7 @@ echo '20 4 * * * root /usr/local/sbin/jarnis-honeypot-update' > /etc/cron.d/jarn
 
 Disable: `systemctl disable --now jarnis-honeypot-update.timer` (and `rm -f /etc/cron.d/jarnis-honeypot-update` if you used cron).
 
-Optional `/etc/jarnis-honeypot-update.conf`: `NAME` (pin one container; default is every matching honeypot on the host), `IMAGE` (default `jarnis/honeypot:latest`), `ENV_FILE` (used only when `NAME` is set; default `/root/jarnis-honeypot.env`), `HEALTH_WAIT` (seconds the new container must stay up before the old one is removed; default `8`, minimum `3`), `ALLOW_STOPPED` (default `0`; `1` = a stopped sensor with the current image is only a warning), `LOCK_FILE` (default `/run/jarnis-honeypot-update.lock`; a non-root member of the `docker` group running the script by hand cannot create that file and needs e.g. `LOCK_FILE=$XDG_RUNTIME_DIR/jarnis-honeypot-update.lock`), `LOG_FILE` (default `/var/log/jarnis-honeypot-update.log`; every run — cron, systemd timer, or manual — appends a start and end line in UTC with the trigger, the old and new image digests, and the result; set it empty to disable; a symlink is refused — logging is skipped with a warning, the update itself continues; no tokens or secrets are written), `UPDATE_TRIGGER` (optional `cron`, `timer`, or `manual`; any other value is logged as `unknown`; if unset, a tty is treated as manual, a systemd `INVOCATION_ID` as timer, otherwise cron). Without `NAME`, each container keeps its own env from inspect. The script never prints the env file or token.
+Optional `/etc/jarnis-honeypot-update.conf`: `NAME` (pin one container; default is every matching honeypot on the host), `IMAGE` (default `ghcr.io/j-a-r-n-i-s/honeypot:latest`; Hub `jarnis/honeypot` still allowed), `ENV_FILE` (used only when `NAME` is set; default `/root/jarnis-honeypot.env`), `HEALTH_WAIT` (seconds the new container must stay up before the old one is removed; default `8`, minimum `3`), `ALLOW_STOPPED` (default `0`; `1` = a stopped sensor with the current image is only a warning), `LOCK_FILE` (default `/run/jarnis-honeypot-update.lock`; a non-root member of the `docker` group running the script by hand cannot create that file and needs e.g. `LOCK_FILE=$XDG_RUNTIME_DIR/jarnis-honeypot-update.lock`), `LOG_FILE` (default `/var/log/jarnis-honeypot-update.log`; every run — cron, systemd timer, or manual — appends a start and end line in UTC with the trigger, the old and new image digests, and the result; set it empty to disable; a symlink is refused — logging is skipped with a warning, the update itself continues; no tokens or secrets are written), `UPDATE_TRIGGER` (optional `cron`, `timer`, or `manual`; any other value is logged as `unknown`; if unset, a tty is treated as manual, a systemd `INVOCATION_ID` as timer, otherwise cron). Without `NAME`, each container keeps its own env from inspect. The script never prints the env file or token.
 
 ### CI secrets (Hub publish)
 
