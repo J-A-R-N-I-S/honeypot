@@ -309,3 +309,36 @@ func TestHTTPRateLimitedPerPath(t *testing.T) {
 		t.Fatal("path allowed again after a minute")
 	}
 }
+
+// M12b: after many distinct source IPs hit, advancing past ScanWindow must
+// drop expired entries from t.hits (including IPs that never return).
+func TestHitsMapPrunesExpiredSourceIPs(t *testing.T) {
+	start := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	now := start
+	tr := NewWithClock(func() time.Time { return now })
+
+	const n = 200
+	for i := 0; i < n; i++ {
+		ip := fmt.Sprintf("198.51.%d.%d", (i>>8)&255, i&255) // TEST-NET-2 canaries
+		got := tr.Observe(queue.Event{Service: "ssh", SourceIP: ip, EventType: "connection"})
+		if len(got) != 1 {
+			t.Fatalf("seed %s: %+v", ip, got)
+		}
+	}
+	if len(tr.hits) != n {
+		t.Fatalf("after seed: len(hits)=%d want %d", len(tr.hits), n)
+	}
+
+	now = start.Add(ScanWindow + time.Second)
+	// One new IP triggers cleanup; expired IPs must leave the map.
+	got := tr.Observe(queue.Event{Service: "http", SourceIP: "203.0.113.99", EventType: "connection"})
+	if len(got) != 1 {
+		t.Fatalf("trigger observe: %+v", got)
+	}
+	if len(tr.hits) != 1 {
+		t.Fatalf("M12b hits not pruned after window: len(hits)=%d want 1", len(tr.hits))
+	}
+	if _, ok := tr.hits["203.0.113.99"]; !ok {
+		t.Fatalf("expected only the fresh IP to remain, got keys=%d", len(tr.hits))
+	}
+}

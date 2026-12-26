@@ -3,11 +3,13 @@ package httpserv
 import (
 	"bytes"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/j-a-r-n-i-s/honeypot/internal/jarnis"
 	"github.com/j-a-r-n-i-s/honeypot/internal/queue"
@@ -255,5 +257,52 @@ func TestHTTPCaptureLogIsEscaped(t *testing.T) {
 	out := strings.TrimRight(buf.String(), "\n")
 	if !strings.Contains(out, "http capture") || strings.Contains(out, "\n") {
 		t.Fatalf("log injection / missing log: %q", out)
+	}
+}
+
+func TestHTTPConnectionLimitRejectsExcess(t *testing.T) {
+	// Planned cap matches SSH/Telnet (README); excess must be closed without
+	// blocking Accept (M12a / M5).
+	const limit = 64
+	s := &Server{
+		Addr:   "127.0.0.1:0",
+		Report: func(queue.Event) {},
+	}
+	if err := s.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	go func() { _ = s.Serve() }()
+	addr := s.ListenAddr().String()
+
+	held := make([]net.Conn, 0, limit)
+	defer func() {
+		for _, c := range held {
+			_ = c.Close()
+		}
+	}()
+	for i := 0; i < limit; i++ {
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("hold dial %d: %v", i, err)
+		}
+		held = append(held, c)
+	}
+	// Held conns are accepted and parked in ReadHeaderTimeout; give Serve a moment.
+	time.Sleep(200 * time.Millisecond)
+
+	extra, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("excess dial: %v", err)
+	}
+	defer extra.Close()
+	_ = extra.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+	buf := make([]byte, 8)
+	_, rerr := extra.Read(buf)
+	if rerr == nil {
+		t.Fatal("M12a: excess connection stayed open (no concurrent limit)")
+	}
+	if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("M12a/M5: excess connection did not close promptly (accepted or Accept blocked): %v", rerr)
 	}
 }
