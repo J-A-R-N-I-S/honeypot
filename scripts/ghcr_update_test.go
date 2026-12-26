@@ -14,6 +14,33 @@ const (
 	hubLatest  = "jarnis/honeypot:latest"
 )
 
+// setConfigImage makes the docker stub report image as Config.Image of
+// container id. The shared stub always answers "other/image:latest", so a
+// wrapper in front of it answers this one query and passes on the rest.
+func (h *stubHost) setConfigImage(id, image string) {
+	h.t.Helper()
+	stub, err := filepath.Abs("testdata/docker-stub.sh")
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.setFile(id, "config_image", image+"\n")
+	wrapper := `#!/bin/sh
+if [ "$1" = inspect ] && [ "${3:-}" = '{{.Config.Image}}' ] && [ -f "$STUB_STATE/c/$4/config_image" ]; then
+    echo "$*" >> "$STUB_STATE/calls.log"
+    exec cat "$STUB_STATE/c/$4/config_image"
+fi
+exec "` + stub + `" "$@"
+`
+	docker := filepath.Join(h.bin, "docker")
+	// Remove the symlink first: writing through it would change the stub.
+	if err := os.Remove(docker); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.WriteFile(docker, []byte(wrapper), 0o755); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
 // T1: GHCR tag and digest are accepted as IMAGE (main rejects *ghcr.io*).
 func TestGHCRImageTagAndDigestAccepted(t *testing.T) {
 	for _, image := range []string{ghcrLatest, ghcrDigest} {
@@ -66,7 +93,7 @@ func TestHubInventoryContainerMigratesToGHCR(t *testing.T) {
 	h := newStubHost(t)
 	// Recognition via Config.Image only (no honeypot label).
 	h.addContainerLabels("old1", "jarnis-honeypot", "sha256:old", true, "")
-	h.setFile("old1", "config_image", hubLatest+"\n")
+	h.setConfigImage("old1", hubLatest)
 	h.setFile("old1", "mounts", "volume|jarnis-honeypot-state|/var/lib/jarnis-honeypot|true\nbind|/etc/jarnis/host.key|/etc/jarnis/host.key|false\n")
 
 	code, out := h.run(
