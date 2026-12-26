@@ -251,6 +251,7 @@ func (t *Tracker) maybeScanLocked(trigger queue.Event, services []string, now ti
 }
 
 func (t *Tracker) recordHitLocked(ip, service string, now time.Time) {
+	t.pruneHitsLocked(now)
 	old := t.hits[ip]
 	kept := make([]hit, 0, len(old)+1)
 	found := false
@@ -269,11 +270,26 @@ func (t *Tracker) recordHitLocked(ip, service string, now time.Time) {
 	if !found {
 		kept = append(kept, hit{service: service, at: now})
 	}
-	if len(kept) == 0 {
-		delete(t.hits, ip)
-		return
-	}
 	t.hits[ip] = kept
+}
+
+// pruneHitsLocked drops source IPs whose hits all fall outside ScanWindow so
+// t.hits cannot grow without bound under a long-lived scan of many IPs.
+func (t *Tracker) pruneHitsLocked(now time.Time) {
+	for ip, hits := range t.hits {
+		n := 0
+		for _, h := range hits {
+			if now.Sub(h.at) < ScanWindow {
+				hits[n] = h
+				n++
+			}
+		}
+		if n == 0 {
+			delete(t.hits, ip)
+			continue
+		}
+		t.hits[ip] = hits[:n]
+	}
 }
 
 func (t *Tracker) servicesInWindowLocked(ip string, now time.Time) []string {

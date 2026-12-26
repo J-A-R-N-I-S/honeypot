@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/j-a-r-n-i-s/honeypot/internal/jarnis"
 	"github.com/j-a-r-n-i-s/honeypot/internal/netaddr"
@@ -22,18 +23,23 @@ import (
 
 // Server is the HTTP decoy. With TLS set it serves HTTPS on the same handler
 // (self-signed decoy certificate, see internal/tlscert).
+// defaultMaxConns matches the SSH/Telnet session cap (README): extras are closed.
+const defaultMaxConns = 64
+
 type Server struct {
 	Addr string
 	// WrapListener (optional) wraps the bound listener, e.g. health.Tracker.Wrap.
 	WrapListener func(net.Listener) net.Listener
-	Designs      func() []jarnis.Design
-	Mode         func() string
-	Report       func(queue.Event)
-	TLS          *tls.Config
-	rr           atomic.Uint64
-	mu           sync.Mutex
-	server       *http.Server
-	ln           net.Listener
+	// MaxConns caps concurrent HTTP/HTTPS connections. Zero means defaultMaxConns.
+	MaxConns int
+	Designs  func() []jarnis.Design
+	Mode     func() string
+	Report   func(queue.Event)
+	TLS      *tls.Config
+	rr       atomic.Uint64
+	mu       sync.Mutex
+	server   *http.Server
+	ln       net.Listener
 }
 
 // Listen opens the TCP listener without serving yet (see Serve).
@@ -45,6 +51,12 @@ func (s *Server) Listen() error {
 	if s.WrapListener != nil {
 		ln = s.WrapListener(ln)
 	}
+	max := s.MaxConns
+	if max <= 0 {
+		max = defaultMaxConns
+	}
+	// Reject excess without blocking Accept (same idea as sshserv's semaphore).
+	ln = &limitListener{Listener: ln, sem: make(chan struct{}, max)}
 	if s.TLS != nil {
 		ln = tls.NewListener(ln, s.TLS)
 	}
@@ -444,12 +456,50 @@ h1{margin:0 0 4px;font-size:1.25rem}p{margin:0 0 8px;color:#ffffff8a;font-size:.
 <button type="submit">Sign in</button></form></div></body></html>`
 }
 
+// clip trims s and limits it to at most n bytes without splitting a UTF-8 rune.
 func clip(s string, n int) string {
 	s = strings.TrimSpace(s)
-	if len(s) > n {
-		return s[:n]
+	if n <= 0 || len(s) <= n {
+		return s
 	}
-	return s
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// limitListener caps concurrent connections. When full, Accept still drains the
+// listen queue but closes the surplus immediately instead of waiting for a slot.
+type limitListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.sem <- struct{}{}:
+			return &limitConn{Conn: c, sem: l.sem}, nil
+		default:
+			_ = c.Close()
+		}
+	}
+}
+
+type limitConn struct {
+	net.Conn
+	sem  chan struct{}
+	once sync.Once
+}
+
+func (c *limitConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { <-c.sem })
+	return err
 }
 
 // Escape is available if templates ever interpolate attacker text into HTML.
