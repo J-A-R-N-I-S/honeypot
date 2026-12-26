@@ -188,7 +188,9 @@ func (s *Server) handle(nc net.Conn, signer ssh.Signer) {
 		MaxAuthTries: 4,
 		PasswordCallback: func(conn ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
 			sawPassword = true
-			user := conn.User()
+			// Match HTTP: credentials clipped to 200 before queue/report; log user to 64.
+			user := queue.Clip(conn.User(), 200)
+			password := queue.Clip(string(pass), 200)
 			ver := string(conn.ClientVersion())
 			if ver == "" {
 				ver = ident
@@ -197,7 +199,7 @@ func (s *Server) handle(nc net.Conn, signer ssh.Signer) {
 				s.Report(queue.Event{
 					Service:    "ssh",
 					Username:   user,
-					Password:   string(pass),
+					Password:   password,
 					SourceIP:   src,
 					SourcePort: sport,
 					SessionID:  fmt.Sprintf("%x", conn.SessionID()),
@@ -208,7 +210,7 @@ func (s *Server) handle(nc net.Conn, signer ssh.Signer) {
 					},
 				})
 			}
-			jarnis.Logf("ssh capture %s user=%q (denied)", src, user)
+			jarnis.Logf("ssh capture %s user=%q (denied)", src, queue.Clip(user, 64))
 			return nil, fmt.Errorf("permission denied")
 		},
 		PublicKeyCallback: rejectKey,
@@ -236,7 +238,7 @@ func (s *Server) handle(nc net.Conn, signer ssh.Signer) {
 		ident = v
 	}
 	// If we ever got here, a future bug granted auth. Tear down immediately.
-	log.Printf("ssh unexpected authenticated conn from %s user=%q — closing", src, conn.User())
+	log.Printf("ssh unexpected authenticated conn from %s user=%q — closing", src, queue.Clip(conn.User(), 64))
 	_ = conn.Close()
 	go ssh.DiscardRequests(reqs)
 	for ch := range chans {

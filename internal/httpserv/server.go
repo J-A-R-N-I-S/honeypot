@@ -20,6 +20,9 @@ import (
 	"github.com/j-a-r-n-i-s/honeypot/internal/queue"
 )
 
+// maxConns caps concurrent connections per Server, like the SSH/Telnet cap.
+const maxConns = 64
+
 // Server is the HTTP decoy. With TLS set it serves HTTPS on the same handler
 // (self-signed decoy certificate, see internal/tlscert).
 type Server struct {
@@ -45,6 +48,9 @@ func (s *Server) Listen() error {
 	if s.WrapListener != nil {
 		ln = s.WrapListener(ln)
 	}
+	// Outside WrapListener, so the health tracker keeps seeing every Accept;
+	// inside TLS, so surplus connections are closed before any handshake.
+	ln = &limitListener{Listener: ln, sem: make(chan struct{}, maxConns)}
 	if s.TLS != nil {
 		ln = tls.NewListener(ln, s.TLS)
 	}
@@ -444,12 +450,40 @@ h1{margin:0 0 4px;font-size:1.25rem}p{margin:0 0 8px;color:#ffffff8a;font-size:.
 <button type="submit">Sign in</button></form></div></body></html>`
 }
 
-func clip(s string, n int) string {
-	s = strings.TrimSpace(s)
-	if len(s) > n {
-		return s[:n]
+func clip(s string, n int) string { return queue.Clip(s, n) }
+
+// limitListener caps concurrent connections. When full, Accept still drains the
+// listen queue but closes the surplus immediately instead of waiting for a slot.
+type limitListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.sem <- struct{}{}:
+			return &limitConn{Conn: c, sem: l.sem}, nil
+		default:
+			_ = c.Close()
+		}
 	}
-	return s
+}
+
+type limitConn struct {
+	net.Conn
+	sem  chan struct{}
+	once sync.Once
+}
+
+func (c *limitConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { <-c.sem })
+	return err
 }
 
 // Escape is available if templates ever interpolate attacker text into HTML.

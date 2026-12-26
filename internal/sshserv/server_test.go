@@ -1,13 +1,17 @@
 package sshserv
 
 import (
+	"bytes"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/j-a-r-n-i-s/honeypot/internal/queue"
 	"golang.org/x/crypto/ssh"
@@ -247,4 +251,98 @@ func TestHostKeyReadOnlyDirFallsBackToEphemeral(t *testing.T) {
 	if len(ents) != 0 {
 		t.Fatalf("nothing should be written to a read-only dir, got %d entries", len(ents))
 	}
+}
+
+// H8: oversize SSH username/password must be clipped before queue and log
+// (README: usernames clipped to 64 in the log; queue matches HTTP's 200).
+func TestSSHClipsOversizeCredentials(t *testing.T) {
+	var logBuf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	var mu sync.Mutex
+	var got []queue.Event
+	s := startSSH(t, func(ev queue.Event) {
+		mu.Lock()
+		got = append(got, ev)
+		mu.Unlock()
+	})
+
+	const wantQueue = 200
+	const wantLogUser = 64
+	// Canary-only. Multibyte at the 200-byte boundary so a byte cut splits a rune.
+	longUser := strings.Repeat("U", 198) + strings.Repeat("ä", 5000) // ä is 2 bytes
+	longPass := strings.Repeat("P", 199) + strings.Repeat("€", 4000) // € is 3 bytes
+	if len(longUser) < 10000 || len(longPass) < 10000 {
+		t.Fatalf("fixture too short: user=%d pass=%d", len(longUser), len(longPass))
+	}
+
+	cfg := &ssh.ClientConfig{
+		User:            longUser,
+		Auth:            []ssh.AuthMethod{ssh.Password(longPass)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         8 * time.Second,
+	}
+	_, err := ssh.Dial("tcp", s.Addr, cfg)
+	if err == nil {
+		t.Fatal("ssh login must never succeed")
+	}
+	evs := waitEvents(t, &mu, &got, 1)
+	if len(evs) < 1 {
+		t.Fatalf("no event captured (dial err %v)", err)
+	}
+	ev := evs[0]
+	if ev.EventType != "login_attempt" {
+		t.Fatalf("eventType %q", ev.EventType)
+	}
+	if ev.Username == longUser || len(ev.Username) > wantQueue {
+		t.Errorf("H8 queue username not clipped: len=%d (full=%d)", len(ev.Username), len(longUser))
+	}
+	if ev.Password == longPass || len(ev.Password) > wantQueue {
+		t.Errorf("H8 queue password not clipped: len=%d (full=%d)", len(ev.Password), len(longPass))
+	}
+	if !utf8.ValidString(ev.Username) {
+		t.Errorf("H8 username clip split a UTF-8 sequence: %q", ev.Username)
+	}
+	if !utf8.ValidString(ev.Password) {
+		t.Errorf("H8 password clip split a UTF-8 sequence: %q", ev.Password)
+	}
+	out := logBuf.String()
+	if !strings.Contains(out, "ssh capture") {
+		t.Fatalf("missing ssh capture log: %q", out)
+	}
+	if strings.Contains(out, longUser) {
+		t.Errorf("H8 log contains full username (%d bytes)", len(longUser))
+	}
+	if strings.Contains(out, "PPPPPPPP") {
+		t.Errorf("H8 log must never contain the password")
+	}
+	logged := sshLoggedUser(t, out)
+	if utf8.RuneCountInString(logged) > wantLogUser {
+		t.Errorf("H8 log user has %d runes, want <= %d", utf8.RuneCountInString(logged), wantLogUser)
+	}
+	if !utf8.ValidString(logged) {
+		t.Fatalf("H8 log user is not valid UTF-8: %q", logged)
+	}
+}
+
+// sshLoggedUser extracts the username from an ssh capture log line written with %q.
+func sshLoggedUser(t *testing.T, out string) string {
+	t.Helper()
+	const key = "user="
+	i := strings.Index(out, key)
+	if i < 0 {
+		t.Fatalf("no user= in log: %q", out)
+	}
+	rest := out[i+len(key):]
+	u, err := strconv.QuotedPrefix(rest)
+	if err != nil {
+		t.Fatalf("parse user= %q: %v", rest, err)
+	}
+	s, err := strconv.Unquote(u)
+	if err != nil {
+		t.Fatalf("unquote %s: %v", u, err)
+	}
+	return s
 }

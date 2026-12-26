@@ -37,6 +37,7 @@ type Tracker struct {
 	now   func() time.Time
 	last  map[string]time.Time // ip\x00service → last connection/scan emit
 	hits  map[string][]hit     // ip → recent distinct service hits (first-seen order)
+	swept time.Time            // last full sweep of hits
 	atk   map[string]time.Time // ip\x00attack\x00kind → last attack emit (bounded)
 	burst map[string]burst     // ip → HTTP events in the current minute
 }
@@ -251,6 +252,7 @@ func (t *Tracker) maybeScanLocked(trigger queue.Event, services []string, now ti
 }
 
 func (t *Tracker) recordHitLocked(ip, service string, now time.Time) {
+	t.pruneHitsLocked(now)
 	old := t.hits[ip]
 	kept := make([]hit, 0, len(old)+1)
 	found := false
@@ -269,11 +271,29 @@ func (t *Tracker) recordHitLocked(ip, service string, now time.Time) {
 	if !found {
 		kept = append(kept, hit{service: service, at: now})
 	}
-	if len(kept) == 0 {
-		delete(t.hits, ip)
+	t.hits[ip] = kept
+}
+
+// pruneHitsLocked drops source IPs without a hit inside ScanWindow, including
+// IPs that never come back. It sweeps at most once per ScanWindow: a full sweep
+// on every hit would be quadratic during a flood from many IPs.
+func (t *Tracker) pruneHitsLocked(now time.Time) {
+	if now.Sub(t.swept) < ScanWindow {
 		return
 	}
-	t.hits[ip] = kept
+	t.swept = now
+	for ip, hits := range t.hits {
+		live := false
+		for _, h := range hits {
+			if now.Sub(h.at) < ScanWindow {
+				live = true
+				break
+			}
+		}
+		if !live {
+			delete(t.hits, ip)
+		}
+	}
 }
 
 func (t *Tracker) servicesInWindowLocked(ip string, now time.Time) []string {

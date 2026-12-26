@@ -2,13 +2,18 @@ package httpserv
 
 import (
 	"bytes"
+	"crypto/tls"
+	"errors"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/j-a-r-n-i-s/honeypot/internal/health"
 	"github.com/j-a-r-n-i-s/honeypot/internal/jarnis"
 	"github.com/j-a-r-n-i-s/honeypot/internal/queue"
 )
@@ -255,5 +260,68 @@ func TestHTTPCaptureLogIsEscaped(t *testing.T) {
 	out := strings.TrimRight(buf.String(), "\n")
 	if !strings.Contains(out, "http capture") || strings.Contains(out, "\n") {
 		t.Fatalf("log injection / missing log: %q", out)
+	}
+}
+
+// M12a: connections above the cap are closed at once, the accept loop keeps
+// running (health tracker stays healthy), and a closed connection frees its slot.
+func TestHTTPConnectionLimitRejectsExcess(t *testing.T) {
+	const limit = 64
+	for _, tc := range []struct {
+		name string
+		tls  *tls.Config
+	}{{"http", nil}, {"https", &tls.Config{}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := health.NewTracker(tc.name)
+			s := &Server{Addr: "127.0.0.1:0", TLS: tc.tls, WrapListener: tracker.Wrap(tc.name)}
+			if err := s.Listen(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			go func() { _ = s.Serve() }()
+
+			dial := func() net.Conn {
+				t.Helper()
+				c, err := net.DialTimeout("tcp", s.ListenAddr().String(), 2*time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = c.Close() })
+				return c
+			}
+			// The server sends nothing first, so a read times out while the
+			// connection is open and fails otherwise once it was closed.
+			open := func(c net.Conn) bool {
+				_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+				_, err := c.Read(make([]byte, 1))
+				var ne net.Error
+				return errors.As(err, &ne) && ne.Timeout()
+			}
+
+			held := make([]net.Conn, limit)
+			for i := range held {
+				held[i] = dial()
+			}
+			// Several in a row: a blocked accept loop would leave them open.
+			for i := 0; i < 3; i++ {
+				if open(dial()) {
+					t.Fatalf("M12a: connection %d stayed open, want it closed (limit %d)", limit+1+i, limit)
+				}
+			}
+			if !open(held[0]) || !open(held[limit-1]) {
+				t.Fatal("connections within the limit must stay open")
+			}
+			if err := tracker.Healthy(time.Now(), 100*time.Millisecond); err != nil {
+				t.Fatalf("accept loop blocked at the limit: %v", err)
+			}
+
+			_ = held[0].Close()
+			deadline := time.Now().Add(3 * time.Second)
+			for !open(dial()) {
+				if time.Now().After(deadline) {
+					t.Fatal("slot not released after a connection closed")
+				}
+			}
+		})
 	}
 }
