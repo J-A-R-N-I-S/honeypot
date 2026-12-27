@@ -111,6 +111,34 @@ func validToken(t string) bool {
 	return len(t) >= 20 && t != "${HONEYPOT_TOKEN}"
 }
 
+// resolveToken picks the sensor API token for check-in.
+// Priority: valid env token; else HONEYPOT_CODE via enroll; else a valid token
+// already stored in enroll.json; else ok=false (caller waits for env).
+// enroll is injected so tests need no network. logf must never receive the token.
+func resolveToken(envToken, code, enrollPath string, enroll func(code, path string) (string, error), logf func(string, ...any)) (token string, ok bool) {
+	if validToken(envToken) {
+		return envToken, true
+	}
+	if code != "" {
+		got, err := enroll(code, enrollPath)
+		if err != nil {
+			logf("HONEYPOT_CODE not accepted: %v. Get a new command in the portal and recreate the container", err)
+		} else {
+			token = got
+		}
+		if validToken(token) {
+			return token, true
+		}
+		return "", false
+	}
+	stored, err := jarnis.LoadStoredToken(enrollPath)
+	if err == nil && validToken(stored) {
+		logf("using stored token from enroll.json")
+		return stored, true
+	}
+	return "", false
+}
+
 // fallbackIPFromEnv reads JARNIS_API_FALLBACK_IP: unset/empty = default,
 // "off"/"none" = disabled, otherwise an IP literal.
 func fallbackIPFromEnv() string {
@@ -163,8 +191,7 @@ func main() {
 
 	log.Printf("version %s", jarnis.ReportedVersion())
 
-	token := tokenFromEnv()
-	if code := codeFromEnv(); !validToken(token) && code != "" {
+	token, ok := resolveToken(tokenFromEnv(), codeFromEnv(), jarnis.DefaultEnrollPath, func(code, path string) (string, error) {
 		waitSince := time.Now()
 		beat := func() {
 			if err := health.TouchWaiting(health.Path(), time.Now(), waitSince); err != nil {
@@ -173,19 +200,14 @@ func main() {
 		}
 		beat()
 		cli := jarnis.NewWithOptions("https://jarnis.io/api", "", "", jarnis.Options{FallbackIP: fallbackIPFromEnv()})
-		got, err := cli.Enroll(code, jarnis.DefaultEnrollPath, func(d time.Duration) {
+		return cli.Enroll(code, path, func(d time.Duration) {
 			for ; d > 0; d -= 15 * time.Second {
 				beat()
 				time.Sleep(min(d, 15*time.Second))
 			}
 		})
-		if err != nil {
-			log.Printf("HONEYPOT_CODE not accepted: %v. Get a new command in the portal and recreate the container", err)
-		} else {
-			token = got
-		}
-	}
-	if !validToken(token) {
+	}, log.Printf)
+	if !ok {
 		log.Printf("waiting for HONEYPOT_TOKEN (env only — not the start command)")
 		waitSince := time.Now()
 		for {

@@ -59,6 +59,16 @@ func loadEnrollment(path string) (enrollment, error) {
 	return e, nil
 }
 
+// LoadStoredToken returns the API token from a previously written enroll.json.
+// Errors never include the token value; callers must not log the token.
+func LoadStoredToken(path string) (string, error) {
+	e, err := loadEnrollment(path)
+	if err != nil {
+		return "", err
+	}
+	return e.Token, nil
+}
+
 // RedeemCode exchanges a one-time install code for the sensor token. Neither
 // value is part of a returned error.
 func (c *Client) RedeemCode(code string) (string, error) {
