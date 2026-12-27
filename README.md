@@ -21,7 +21,7 @@ docker run -d --name jarnis-honeypot --pull always \
   ghcr.io/j-a-r-n-i-s/honeypot
 ```
 
-The sensor exchanges the code for its token on the first start and keeps the token on the state volume (`enroll.json`, mode 0600), so keep the volume. Only **one** environment variable is required for this path. Alternatively set `-e HONEYPOT_TOKEN=hpt_…` with the full token from create/rotate (~52 characters — not a truncated prefix); in the app, `${HONEYPOT_TOKEN}` is a placeholder — paste the real secret.
+The sensor exchanges the code for its token on the first start and keeps the token on the state volume (`enroll.json`, mode 0600), so keep the volume — a recreate without `HONEYPOT_CODE` or `HONEYPOT_TOKEN` reuses that stored token. Only **one** environment variable is required for this path. Alternatively set `-e HONEYPOT_TOKEN=hpt_…` with the full token from create/rotate (~52 characters — not a truncated prefix); in the app, `${HONEYPOT_TOKEN}` is a placeholder — paste the real secret.
 
 **Before you run it:** move the host's own sshd off port 22 (for example to 2222) and confirm a login on the new port — the decoy takes 22. Or remap the published host ports in the `-p` flags. See [Remap ports or move sshd](https://jarnis.io/guides/honeypot-installieren#ports-and-sshd) and [Ports and firewall](#ports-and-firewall). Published ports bind on all interfaces (`0.0.0.0` / `[::]`) on purpose: the honeypot must be reachable from the internet. Docker-published ports **bypass ufw** (Docker writes its own iptables rules), so `ufw deny 22` does not hide the decoy — and do not publish anything else from this host you would not expose.
 

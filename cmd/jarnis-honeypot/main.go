@@ -131,7 +131,11 @@ func resolveToken(envToken, code, enrollPath string, enroll func(code, path stri
 		}
 		return "", false
 	}
-	// Stored enroll.json is consulted after the fix for issue #69.
+	stored, err := jarnis.LoadStoredToken(enrollPath)
+	if err == nil && validToken(stored) {
+		logf("using stored token from enroll.json")
+		return stored, true
+	}
 	return "", false
 }
 
