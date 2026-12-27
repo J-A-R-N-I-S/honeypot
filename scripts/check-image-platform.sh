@@ -87,8 +87,10 @@ if [ -n "$want_goarm" ]; then
 	# file(1) cannot tell GOARM=6 from GOARM=7; buildinfo can.
 	# Also require Dockerfile TARGETVARIANT→GOARM wiring so removing it fails
 	# even when the Go toolchain default is already GOARM=7 for linux/arm.
-	if ! grep -q 'TARGETVARIANT' Dockerfile || ! grep -Eq 'GOARM|goarm' Dockerfile; then
-		echo "Dockerfile missing TARGETVARIANT/GOARM handling for arm/v7" >&2
+	# Require the executable case that maps TARGETVARIANT→goarm (not comments).
+	if ! grep -Eq 'case[[:space:]]+"\$\{TARGETVARIANT\}"' Dockerfile \
+		|| ! grep -Eq 'v7\)[[:space:]]*goarm=7' Dockerfile; then
+		echo "Dockerfile missing TARGETVARIANT→GOARM=7 case for arm/v7" >&2
 		rm -f "$bin"
 		exit 1
 	fi
