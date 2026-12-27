@@ -723,3 +723,147 @@ func TestDuplicateHostPortsFollowTheSingleExposedPort(t *testing.T) {
 		t.Fatalf("create args:\n%s\nupdater:\n%s", args, out)
 	}
 }
+
+// Canary digest / token values for image-env tests (never real host secrets).
+const (
+	stubRepoDigestHex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	stubRepoDigest    = "sha256:" + stubRepoDigestHex
+	stubRepoDigestRef = "ghcr.io/j-a-r-n-i-s/honeypot@" + stubRepoDigest
+	imageEnvToken     = "hpt_CANARY_TOKEN_image_env_0123456789abcdef"
+	imageEnvCode      = "hpi_CANARY_CODE_image_env_0123456789abcdef"
+)
+
+func (h *stubHost) soleEnvFile() string {
+	h.t.Helper()
+	ids := h.containerIDs()
+	if len(ids) != 1 {
+		h.t.Fatalf("want 1 container, got %v", ids)
+	}
+	b, err := os.ReadFile(filepath.Join(h.state, "c", ids[0], "env"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return string(b)
+}
+
+// TestUpdateRecreateSetsImageEnv (T4): recreate passes -e JARNIS_IMAGE_REF and
+// -e JARNIS_IMAGE_DIGEST from IMAGE / RepoDigest.
+func TestUpdateRecreateSetsImageEnv(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+
+	image := "ghcr.io/j-a-r-n-i-s/honeypot:latest"
+	code, out := h.run(
+		"STUB_IMAGE="+image,
+		"IMAGE="+image,
+		"STUB_REPO_DIGEST="+stubRepoDigestRef,
+		"LOG_FILE="+filepath.Join(h.state, "update.log"),
+	)
+	if code != 0 || !strings.Contains(out, "recreated jarnis-honeypot") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	args := "\n" + h.soleCreateArgs() + "\n"
+	wantRef := "\n-e\nJARNIS_IMAGE_REF=" + image + "\n"
+	wantDig := "\n-e\nJARNIS_IMAGE_DIGEST=" + stubRepoDigest + "\n"
+	if !strings.Contains(args, wantRef) {
+		t.Fatalf("missing %q in create args:%s", strings.TrimSpace(wantRef), args)
+	}
+	if !strings.Contains(args, wantDig) {
+		t.Fatalf("missing %q in create args:%s", strings.TrimSpace(wantDig), args)
+	}
+}
+
+// TestUpdateRecreateKeepsOtherEnvAndHidesSecrets (T5): other env preserved,
+// old JARNIS_IMAGE_* replaced (not duplicated), token/code never in output.
+func TestUpdateRecreateKeepsOtherEnvAndHidesSecrets(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+
+	oldDigest := "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	envPath := filepath.Join(h.state, "old.env")
+	envBody := "HONEYPOT_TOKEN=" + imageEnvToken + "\n" +
+		"HONEYPOT_CODE=" + imageEnvCode + "\n" +
+		"EXTRA_KEEP=canary-extra\n" +
+		"JARNIS_IMAGE_REF=old.example/honeypot:v0\n" +
+		"JARNIS_IMAGE_DIGEST=" + oldDigest + "\n"
+	if err := os.WriteFile(envPath, []byte(envBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	image := "ghcr.io/j-a-r-n-i-s/honeypot:latest"
+	logFile := filepath.Join(h.state, "update.log")
+	code, out := h.run(
+		"NAME=jarnis-honeypot",
+		"ENV_FILE="+envPath,
+		"STUB_IMAGE="+image,
+		"IMAGE="+image,
+		"STUB_REPO_DIGEST="+stubRepoDigestRef,
+		"LOG_FILE="+logFile,
+	)
+	if code != 0 || !strings.Contains(out, "recreated jarnis-honeypot") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+
+	env := h.soleEnvFile()
+	if !strings.Contains(env, "HONEYPOT_TOKEN="+imageEnvToken) {
+		t.Fatalf("token missing from env-file:\n%s", env)
+	}
+	if !strings.Contains(env, "HONEYPOT_CODE="+imageEnvCode) {
+		t.Fatalf("code missing from env-file:\n%s", env)
+	}
+	if !strings.Contains(env, "EXTRA_KEEP=canary-extra") {
+		t.Fatalf("EXTRA_KEEP missing from env-file:\n%s", env)
+	}
+	if strings.Contains(env, "old.example/honeypot:v0") || strings.Contains(env, oldDigest) {
+		t.Fatalf("old JARNIS_IMAGE_* left in env-file:\n%s", env)
+	}
+	if strings.Count(env, "JARNIS_IMAGE_REF=") > 1 || strings.Count(env, "JARNIS_IMAGE_DIGEST=") > 1 {
+		t.Fatalf("duplicate JARNIS_IMAGE_* in env-file:\n%s", env)
+	}
+
+	args := "\n" + h.soleCreateArgs() + "\n"
+	if !strings.Contains(args, "\n-e\nJARNIS_IMAGE_REF="+image+"\n") {
+		t.Fatalf("missing new IMAGE ref -e in create args:%s", args)
+	}
+	if !strings.Contains(args, "\n-e\nJARNIS_IMAGE_DIGEST="+stubRepoDigest+"\n") {
+		t.Fatalf("missing new digest -e in create args:%s", args)
+	}
+	if strings.Count(args, "JARNIS_IMAGE_REF=") != 1 || strings.Count(args, "JARNIS_IMAGE_DIGEST=") != 1 {
+		t.Fatalf("duplicate image env in create args:%s", args)
+	}
+
+	logBytes, _ := os.ReadFile(logFile)
+	blob := out + string(logBytes)
+	for _, secret := range []string{imageEnvToken, imageEnvCode, "hpt_CANARY_TOKEN_image_env", "hpi_CANARY_CODE_image_env"} {
+		if strings.Contains(blob, secret) {
+			t.Fatalf("secret %q leaked in output/log", secret)
+		}
+	}
+}
+
+// TestUpdateRecreateKeepsHardeningFlags (T6): recreate keeps hardening flags.
+func TestUpdateRecreateKeepsHardeningFlags(t *testing.T) {
+	h := newStubHost(t)
+	h.addContainer("old1", "jarnis-honeypot", "sha256:old", true)
+	code, out := h.run()
+	if code != 0 || !strings.Contains(out, "recreated jarnis-honeypot") {
+		t.Fatalf("code=%d\n%s", code, out)
+	}
+	args := "\n" + h.soleCreateArgs() + "\n"
+	for _, flag := range []string{
+		"--restart\nunless-stopped",
+		"--memory\n64m",
+		"--cpus\n0.25",
+		"--pids-limit\n64",
+		"--read-only",
+		"--cap-drop\nALL",
+		"--security-opt\nno-new-privileges:true",
+		"--tmpfs\n/tmp:size=8m,mode=1777",
+		"-v\njarnis-honeypot-state:/var/lib/jarnis-honeypot",
+		"-p\n2222:22/tcp",
+	} {
+		if !strings.Contains(args, "\n"+flag+"\n") {
+			t.Fatalf("missing hardening/carry flag %q in create args:%s\nupdater:\n%s", flag, args, out)
+		}
+	}
+}

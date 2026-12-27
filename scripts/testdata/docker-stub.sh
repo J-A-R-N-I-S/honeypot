@@ -28,6 +28,10 @@
 #   STUB_EXPOSED_PORTS        image Config.ExposedPorts, comma or space
 #                             separated (default 22/tcp). Empty means none.
 # docker create writes its argv (one per line) to $STUB_STATE/c/<new>/create_args.
+# When create gets --env-file, its contents are copied to $STUB_STATE/c/<new>/env.
+# STUB_REPO_DIGEST: value for `docker image inspect … RepoDigests` (default
+# ghcr.io/j-a-r-n-i-s/honeypot@sha256:aaa…64). Empty STUB_REPO_DIGEST fails the
+# inspect (no RepoDigest).
 set -eu
 S=$STUB_STATE
 echo "$*" >> "$S/calls.log"
@@ -136,7 +140,35 @@ case "$cmd" in
         exit 0
         ;;
     logs) exit 0 ;;
-    image) exit 1 ;;  # image inspect: no image labels
+    image)
+        sub=${1:-}; shift || true
+        case "$sub" in
+            inspect)
+                fmt=; ref=
+                while [ $# -gt 0 ]; do
+                    case "$1" in
+                        --format) fmt=$2; shift 2 ;;
+                        *) ref=$1; shift ;;
+                    esac
+                done
+                case "$fmt" in
+                    *RepoDigest*)
+                        # Explicit empty → no digest (caller must not set env).
+                        if [ "${STUB_REPO_DIGEST+set}" = set ] && [ -z "$STUB_REPO_DIGEST" ]; then
+                            exit 1
+                        fi
+                        printf '%s\n' "${STUB_REPO_DIGEST:-ghcr.io/j-a-r-n-i-s/honeypot@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"
+                        exit 0
+                        ;;
+                esac
+                exit 1
+                ;;
+            *)
+                echo "stub: unsupported docker image $sub" >&2
+                exit 1
+                ;;
+        esac
+        ;;
     inspect)
         [ "$1" = "--format" ] || exit 1
         fmt=$2; ref=$3
@@ -221,11 +253,13 @@ case "$cmd" in
         labels=""
         vollist=""
         statevol=""
+        envfile=""
         while [ $# -gt 0 ]; do
             case "$1" in
                 --name) name=$2; shift 2 ;;
                 --label) labels="$labels$2
 "; shift 2 ;;
+                --env-file) envfile=$2; shift 2 ;;
                 -v)
                     spec=$2; shift 2
                     vname=${spec%%:*}
@@ -260,6 +294,10 @@ case "$cmd" in
             printf '%s\n' "$statevol" > "$S/c/$id/statevol"
         fi
         printf '%s\n' "$argv" > "$S/c/$id/create_args"
+        if [ -n "$envfile" ] && [ -f "$envfile" ]; then
+            cp "$envfile" "$S/c/$id/env"
+            chmod 600 "$S/c/$id/env"
+        fi
         if [ "${STUB_MIRROR_RUN_LABEL:-0}" = 1 ]; then
             printf '%s\n' "$labels" | while IFS= read -r line; do
                 case "$line" in

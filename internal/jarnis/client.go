@@ -13,11 +13,16 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+// getenv reads process environment. Tests replace it to inject
+// JARNIS_IMAGE_REF / JARNIS_IMAGE_DIGEST without touching the real env.
+var getenv = os.Getenv
 
 // Version is the binary build id, set at link time:
 //
