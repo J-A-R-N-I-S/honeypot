@@ -7,7 +7,9 @@
 set -eu
 
 platform=${1:?platform required (e.g. linux/amd64)}
-tag=${2:-"hp:${platform}"}
+# Docker tags cannot contain '/'; default to hp-<os>-<arch>[-<variant>].
+safe=$(printf '%s' "$platform" | tr '/' '-')
+tag=${2:-"hp:${safe}"}
 
 case "$platform" in
 	linux/amd64)
@@ -21,12 +23,14 @@ case "$platform" in
 	linux/arm/v7)
 		want_plat='linux/arm/v7'
 		want_elf='ARM,'
+		want_goarm='GOARM=7'
 		;;
 	*)
 		echo "unsupported platform: $platform" >&2
 		exit 2
 		;;
 esac
+want_goarm=${want_goarm:-}
 
 GO_VERSION=$(awk '
 	/^toolchain[[:space:]]+go[0-9]/ { sub(/^go/, "", $2); tc = $2 }
@@ -69,14 +73,35 @@ trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
 bin=$(mktemp)
 docker cp "$cid:/jarnis-honeypot" "$bin"
 elf=$(file -b "$bin")
-rm -f "$bin"
 case "$elf" in
 	*"$want_elf"*) ;;
 	*)
 		echo "ELF mismatch for $platform: $elf (want substring $want_elf)" >&2
+		rm -f "$bin"
 		exit 1
 		;;
 esac
+if [ -n "$want_goarm" ]; then
+	# file(1) cannot tell GOARM=6 from GOARM=7; buildinfo can.
+	# Also require Dockerfile TARGETVARIANT→GOARM wiring so removing it fails
+	# even when the Go toolchain default is already GOARM=7 for linux/arm.
+	if ! grep -q 'TARGETVARIANT' Dockerfile || ! grep -Eq 'GOARM|goarm' Dockerfile; then
+		echo "Dockerfile missing TARGETVARIANT/GOARM handling for arm/v7" >&2
+		rm -f "$bin"
+		exit 1
+	fi
+	buildinfo=$(go version -m "$bin" 2>/dev/null || true)
+	case "$buildinfo" in
+		*"$want_goarm"*) ;;
+		*)
+			echo "GOARM mismatch for $platform: want $want_goarm in buildinfo" >&2
+			printf '%s\n' "$buildinfo" >&2
+			rm -f "$bin"
+			exit 1
+			;;
+	esac
+fi
+rm -f "$bin"
 
 labels=$(docker image inspect -f '{{json .Config.Labels}}' "$tag")
 for key in org.opencontainers.image.source org.opencontainers.image.revision org.opencontainers.image.version; do
