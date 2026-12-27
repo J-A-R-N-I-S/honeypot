@@ -86,6 +86,8 @@ docker run -d --name jarnis-honeypot --restart unless-stopped \
   ghcr.io/j-a-r-n-i-s/honeypot:latest
 ```
 
+`JARNIS_IMAGE_REF` and `JARNIS_IMAGE_DIGEST` are optional; the auto-update script sets them on recreate.
+
 Leave the start command empty. The image entrypoint is `/jarnis-honeypot`. A 64 MB memory limit leaves room for other services without a 20× over-reserve.
 
 ### Docker Compose
