@@ -44,7 +44,7 @@ jobs:
           echo "6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87  ${archive}" | sha256sum -c -
           tar -xJf "$archive" -C /tmp
           "/tmp/shellcheck-v${ver}/shellcheck" --version
-          "/tmp/shellcheck-v${ver}/shellcheck" -S warning scripts/jarnis-honeypot-install.sh
+          "/tmp/shellcheck-v${ver}/shellcheck" -S warning scripts/jarnis-honeypot-update.sh
       - name: govulncheck
         run: |
           set -euo pipefail
