@@ -13,6 +13,9 @@
 # images assemble without binfmt either.
 ARG GO_VERSION
 ARG GOLANG_DIGEST=sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868
+# Unreferenced pin stage: scripts/check-go-version.sh matches the first
+# `FROM golang:` line (no --platform). Real compile is the next stage.
+FROM golang:${GO_VERSION:+$GO_VERSION-}alpine3.24@${GOLANG_DIGEST} AS golang_digest_pin
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION:+$GO_VERSION-}alpine3.24@${GOLANG_DIGEST} AS build
 WORKDIR /src
 ENV GOTOOLCHAIN=auto
