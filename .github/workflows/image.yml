@@ -105,6 +105,8 @@ jobs:
           build-args: |
             VERSION=${{ github.sha }}
             GO_VERSION=${{ steps.go_version.outputs.version }}
+            REVISION=${{ github.sha }}
+            SOURCE=https://github.com/J-A-R-N-I-S/honeypot
           tags: ${{ steps.meta.outputs.tags }}
 
   ghcr:
@@ -146,15 +148,19 @@ jobs:
           echo "tags<<EOF" >> "$GITHUB_OUTPUT"
           echo "$tags" >> "$GITHUB_OUTPUT"
           echo "EOF" >> "$GITHUB_OUTPUT"
+      # Multi-arch GHCR only (CoS #63). Cross-compile in Dockerfile; no
+      # setup-qemu — runtime stage has no RUN, so arm images need no binfmt.
       - uses: docker/build-push-action@v6
         with:
           context: .
           push: true
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
           provenance: false
           build-args: |
             VERSION=${{ github.sha }}
             GO_VERSION=${{ steps.go_version.outputs.version }}
+            REVISION=${{ github.sha }}
+            SOURCE=https://github.com/J-A-R-N-I-S/honeypot
           tags: ${{ steps.meta.outputs.tags }}
       - name: Point deploy/release.json at published GHCR build
         env:
@@ -237,6 +243,8 @@ jobs:
             --build-arg "VERSION=${GITHUB_SHA}" \
             --build-arg "GO_VERSION=${{ steps.pins.outputs.version }}" \
             --build-arg "GOLANG_DIGEST=${{ steps.pins.outputs.golang_digest }}" \
+            --build-arg "REVISION=${GITHUB_SHA}" \
+            --build-arg "SOURCE=https://github.com/J-A-R-N-I-S/honeypot" \
             --tag honeypot-smoke:pr \
             .
       - name: Start healthy and counter-check missing token
@@ -327,3 +335,51 @@ jobs:
             exit 1
           fi
           echo "counter-check ok: healthcheck exit ${bad_rc}, status stayed not healthy"
+
+  # PR-only: cross-compile all three GHCR platforms without push/login.
+  # OCI export proves amd64+arm64+arm/v7 build; image-smoke covers amd64 start.
+  image-multiarch:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Read Go version and golang digest
+        id: pins
+        run: |
+          set -euo pipefail
+          ver=$(awk '
+            /^toolchain[[:space:]]+go[0-9]/ { sub(/^go/, "", $2); tc = $2 }
+            /^go[[:space:]]+[0-9]/          { gv = $2 }
+            END { v = (tc != "" ? tc : gv); if (v == "") exit 1; print v }
+          ' go.mod)
+          digest=$(awk '
+            /^[[:space:]]*ARG[[:space:]]+GOLANG_DIGEST=/ {
+              sub(/^[^=]*=/, "")
+              gsub(/[[:space:]]/, "")
+              print
+              found = 1
+              exit
+            }
+            END { if (!found) exit 1 }
+          ' Dockerfile)
+          case "$digest" in
+            sha256:*) ;;
+            *) echo "GOLANG_DIGEST is not a sha256 pin: $digest" >&2; exit 1 ;;
+          esac
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "golang_digest=${digest}" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          provenance: false
+          outputs: type=oci,dest=/tmp/honeypot-multi.oci
+          build-args: |
+            VERSION=${{ github.sha }}
+            GO_VERSION=${{ steps.pins.outputs.version }}
+            GOLANG_DIGEST=${{ steps.pins.outputs.golang_digest }}
+            REVISION=${{ github.sha }}
+            SOURCE=https://github.com/J-A-R-N-I-S/honeypot
