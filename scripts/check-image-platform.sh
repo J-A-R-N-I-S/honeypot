@@ -47,9 +47,11 @@ GOLANG_DIGEST=$(awk '
 	}
 	END { if (!found) exit 1 }
 ' Dockerfile)
-REVISION=$(git rev-parse HEAD)
-VERSION=$REVISION
-SOURCE=https://github.com/J-A-R-N-I-S/honeypot
+# Prefer env (mutant archives have no .git); else git HEAD; else unknown.
+REVISION=${REVISION:-$(git rev-parse HEAD 2>/dev/null || true)}
+REVISION=${REVISION:-unknown}
+VERSION=${VERSION:-$REVISION}
+SOURCE=${SOURCE:-https://github.com/J-A-R-N-I-S/honeypot}
 
 docker buildx build \
 	--platform "$platform" \
