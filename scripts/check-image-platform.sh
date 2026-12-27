@@ -132,5 +132,55 @@ case "$labels" in
 		;;
 esac
 
-echo "ok $platform plat=$got_plat elf=$elf"
+# State dir + CA bundle via image export (no qemu exec on arm).
+# tar -tv of docker export: "drwx------ ... var/lib/jarnis-honeypot/"
+# and a non-empty ca-certificates.crt.
+export_tar=$(mktemp)
+docker export "$cid" >"$export_tar"
+state_line=$(tar -tvf "$export_tar" | awk '$NF == "var/lib/jarnis-honeypot/" { print; exit }')
+if [ -z "$state_line" ]; then
+	echo "state dir missing in image export" >&2
+	rm -f "$export_tar"
+	exit 1
+fi
+case "$state_line" in
+	drwx------*) ;;
+	*)
+		echo "state dir mode/type wrong: $state_line (want drwx------ directory)" >&2
+		rm -f "$export_tar"
+		exit 1
+		;;
+esac
+# Owner in docker export is typically 0/0 or root/root.
+case "$state_line" in
+	*0/0*|*root/root*) ;;
+	*)
+		echo "state dir owner wrong: $state_line (want root/root or 0/0)" >&2
+		rm -f "$export_tar"
+		exit 1
+		;;
+esac
+# No .keep (or other files) under the state dir.
+extra=$(tar -tvf "$export_tar" | awk '$NF ~ /^var\/lib\/jarnis-honeypot\// && $NF != "var/lib/jarnis-honeypot/" { print }')
+if [ -n "$extra" ]; then
+	echo "state dir not empty:" >&2
+	printf '%s\n' "$extra" >&2
+	rm -f "$export_tar"
+	exit 1
+fi
+cert_line=$(tar -tvf "$export_tar" | awk '$NF == "etc/ssl/certs/ca-certificates.crt" { print; exit }')
+if [ -z "$cert_line" ]; then
+	echo "ca-certificates.crt missing in image" >&2
+	rm -f "$export_tar"
+	exit 1
+fi
+cert_size=$(printf '%s\n' "$cert_line" | awk '{ print $3 }')
+if [ -z "$cert_size" ] || [ "$cert_size" -lt 1000 ]; then
+	echo "ca-certificates.crt too small or missing size: $cert_line" >&2
+	rm -f "$export_tar"
+	exit 1
+fi
+rm -f "$export_tar"
+
+echo "ok $platform plat=$got_plat elf=$elf state=$state_line cert_bytes=$cert_size"
 echo "labels=$labels"

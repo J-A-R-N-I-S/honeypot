@@ -36,6 +36,12 @@ RUN short=$(printf '%s' "$VERSION" | cut -c1-12) \
     go build -trimpath -ldflags="-s -w -X github.com/j-a-r-n-i-s/honeypot/internal/jarnis.Version=${short}" \
     -o /out/jarnis-honeypot ./cmd/jarnis-honeypot
 
+# Empty state dir with mode 0700, built on $BUILDPLATFORM (no arm QEMU).
+# COPY --chmod=700 of that dir into the runtime image preserves the mode
+# without a target-platform RUN (and without a .keep file in the volume).
+FROM --platform=$BUILDPLATFORM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS statedir
+RUN mkdir -m 700 /statedir
+
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 ARG VERSION=dev
 ARG REVISION=unknown
@@ -49,8 +55,7 @@ LABEL org.opencontainers.image.source="${SOURCE}" \
 # ca-certificates.crt is arch-independent; copy from the build stage so the
 # runtime stage needs no RUN/apk (and no QEMU on arm).
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --chmod=700 <<'EOT' /var/lib/jarnis-honeypot/.keep
-EOT
+COPY --chmod=700 --from=statedir /statedir /var/lib/jarnis-honeypot
 COPY --chmod=755 --from=build /out/jarnis-honeypot /jarnis-honeypot
 COPY --chmod=755 <<'EOT' /usr/local/bin/jarnis-honeypot
 #!/bin/sh
