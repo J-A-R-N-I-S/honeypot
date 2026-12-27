@@ -36,37 +36,7 @@ Customer image: `ghcr.io/j-a-r-n-i-s/honeypot` (tag `latest` or omit the tag —
 
 ## Install guides
 
-### One-command installer
-
-`scripts/jarnis-honeypot-install.sh` is standalone: running it does not read any other file from this repository. The website package (not this commit) will serve the same file at `https://jarnis.io/guides/jarnis-honeypot-install.sh` with a SHA-256 in the guide. Do not put that sum here. Download, check the sum from the guide against the copy of this file on GitHub, then run:
-
-```bash
-d=$(mktemp -d) && cd "$d"
-curl -fsSL -o jarnis-honeypot-install.sh "https://jarnis.io/guides/jarnis-honeypot-install.sh"
-# Put the SHA-256 line from the guide into SHA256SUMS, then:
-sha256sum -c SHA256SUMS
-sh jarnis-honeypot-install.sh
-```
-
-With a portal code the short form is one line. The code can be passed without an option, and the script then picks the ports itself: the usual port of each service (22, 23, 80, 443 and the mail ports) where the host has it free, else the 9xxx port (9022, 9080, …). An existing sensor keeps its ports. `--vps` and `--ports` still override this.
-
-```sh
-curl -fsSL https://jarnis.io/guides/jarnis-honeypot-install.sh | sudo sh -s -- hpi_…
-```
-
-From a clone, `sh scripts/jarnis-honeypot-install.sh` is the same script. Without an install code and with no `--ports` and no `--vps` it publishes the standard ports without asking: 9022:22, 9023:23, 9080:80, 9443:443, 9025:25, 9587:587, 9465:465, 9143:143, 9993:993, 9110:110, 9995:995. `--vps` selects the usual port of each service instead (22, 23, 80, 443, 25, 587, 465, 143, 993, 110, 995). Port 22 collides with sshd. Move sshd first (change the port in `sshd_config`, open the firewall for the new port, reload sshd, test the new connection, and only then close the old one). If port 22 is already in use, the installer stops and starts nothing. If the standard ports are in use, it prints them and, on a terminal, asks for the VPS set or a new list; without a terminal it stops and lists the busy ports. It never changes sshd, `sshd_config`, or the firewall.
-
-If Docker is missing, the installer runs the official script from `https://get.docker.com` without asking, and says so in one line. `--no-docker-install` restores the previous question, or a stop when there is no terminal or `--yes` is set. A failed install stops with an error and does not start a container.
-
-The `hpt_…` token is read with echo off. If `stty -echo` fails, the script stops and does not read the token visibly. German (Sie) or English follows `LANG` / `LC_ALL`, or `--lang de|en`. Prompts come from `/dev/tty`, so a piped download still works. `--install-code` takes a one-time portal code (`hpi_…`) instead of that prompt. The script redeems it with HTTPS `POST` `https://jarnis.io/api/honeypots/install-code.php` and then treats the returned token like one that was typed. If a container is already installed, that replace question comes first, including when the ports match: the portal rotates the token, so the running container would keep an invalid token if it were left in place. Declining, or `--yes` without `--replace`, does not redeem the code. A yes redeems and recreates the container. If a later step fails (image pull, container start, or another abort), the error says the code has been used and to get a new one in the portal. It does not say that nothing changed. The code is sent to curl on standard input, not as a curl argument. Do not combine `--install-code` with `HONEYPOT_TOKEN` or `--token-file`.
-
-Non-interactive (the token stays in the environment, not on the command line):
-
-```bash
-sh jarnis-honeypot-install.sh --yes
-```
-
-Set `HONEYPOT_TOKEN` in the environment before that command, pass `--token-file` with a file that holds the token on its first line, or pass `--install-code`. `--token` is rejected: a value there would be visible in the process list, and the error does not repeat it. Docker receives the token only through `--env-file` (`/root/jarnis-honeypot.env`, mode 600). A second run with the same token and ports does not recreate the container and does not delete the volume `jarnis-honeypot-state`. Different ports or a different token need a confirmation or `--replace`. Without a terminal and without a token it stops. Run it as root; if you are not root, the script stops and tells you to start it with sudo.
+Use [Quick start](#quick-start) above (`docker run` with `ghcr.io/j-a-r-n-i-s/honeypot`), the hardened [Docker](#docker) command, or [Docker Compose](#docker-compose). Full guide: https://jarnis.io/guides/self-hosted-honeypot.html
 
 ### Docker
 
