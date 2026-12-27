@@ -776,6 +776,23 @@ recreate() {
     if [ "$rc" -ne 0 ]; then
         return "$rc"
     fi
+    # Drop previous image identity from the carried env; recreate sets fresh
+    # -e JARNIS_IMAGE_REF / JARNIS_IMAGE_DIGEST below (no duplicates).
+    if [ -f "$envf" ]; then
+        awk -F= '
+            $1 == "JARNIS_IMAGE_REF" || $1 == "JARNIS_IMAGE_DIGEST" { next }
+            { print }
+          ' "$envf" > "$envf.img" && mv "$envf.img" "$envf"
+        chmod 600 "$envf"
+    fi
+    # Image identity for the sensor check-in (optional digest when RepoDigest exists).
+    img_env="-e
+JARNIS_IMAGE_REF=$IMAGE"
+    if [ -n "${IMAGE_DIGEST:-}" ]; then
+        img_env="$img_env
+-e
+JARNIS_IMAGE_DIGEST=$IMAGE_DIGEST"
+    fi
     rc=0
     mounts=$(carried_mounts "$cid") || rc=$?
     if [ "$rc" -eq 2 ]; then
@@ -860,7 +877,7 @@ recreate() {
         restore_previous
         return 1
     fi
-    # word-splitting of ports/mounts/opts is intentional (repeated flags)
+    # word-splitting of ports/mounts/opts/img_env is intentional (repeated flags)
     # shellcheck disable=SC2086
     if ! new_cid=$(docker create --name "$cname" --restart unless-stopped \
         --memory 64m --cpus 0.25 --pids-limit 64 \
@@ -870,6 +887,7 @@ recreate() {
         --label com.jarnis.honeypot=1 \
         --label "com.jarnis.update-run=$RB_TOKEN" \
         --env-file "$envf" \
+        $img_env \
         $opts \
         $ports \
         $mounts \
@@ -1001,6 +1019,30 @@ else
     fi
     NEW=$(docker inspect --format '{{.Id}}' "$IMAGE")
 fi
+
+# RepoDigest of the pulled/local IMAGE → sha256:… for JARNIS_IMAGE_DIGEST.
+# No RepoDigest (or unexpected format) → leave unset; recreate omits -e.
+IMAGE_DIGEST=""
+_repo_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE" 2>/dev/null || true)
+case "$_repo_digest" in
+    *@sha256:[0-9a-f][0-9a-f]*)
+        _d=${_repo_digest##*@}
+        case "$_d" in
+            sha256:[0-9a-f][0-9a-f]*)
+                # Accept only lowercase hex of length 64+prefix (71 chars).
+                if [ "${#_d}" -eq 71 ]; then
+                    IMAGE_DIGEST=$_d
+                fi
+                ;;
+        esac
+        ;;
+    sha256:[0-9a-f][0-9a-f]*)
+        if [ "${#_repo_digest}" -eq 71 ]; then
+            IMAGE_DIGEST=$_repo_digest
+        fi
+        ;;
+esac
+unset _repo_digest _d
 
 ids=$(docker ps -aq)
 if [ -z "$ids" ]; then

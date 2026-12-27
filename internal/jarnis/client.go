@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,37 @@ import (
 // getenv reads process environment. Tests replace it to inject
 // JARNIS_IMAGE_REF / JARNIS_IMAGE_DIGEST without touching the real env.
 var getenv = os.Getenv
+
+// Same rules as website jarnis_honeypot_parse_image_ref / parse_image_digest.
+const maxImageRefBytes = 255
+
+var (
+	imageDigestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	imageRefBadRe = regexp.MustCompile(`[\x00-\x1f\x7f\s]`)
+)
+
+func validImageRef(v string) bool {
+	if v == "" || len(v) > maxImageRefBytes {
+		return false
+	}
+	return !imageRefBadRe.MatchString(v)
+}
+
+func validImageDigest(v string) bool {
+	return imageDigestRe.MatchString(v)
+}
+
+// imageCheckinFromEnv returns optional imageRef / imageDigest from env.
+// Missing or invalid values are omitted (ok=false); never an error.
+func imageCheckinFromEnv() (ref string, refOK bool, digest string, digestOK bool) {
+	if v := getenv("JARNIS_IMAGE_REF"); validImageRef(v) {
+		ref, refOK = v, true
+	}
+	if v := getenv("JARNIS_IMAGE_DIGEST"); validImageDigest(v) {
+		digest, digestOK = v, true
+	}
+	return ref, refOK, digest, digestOK
+}
 
 // Version is the binary build id, set at link time:
 //
@@ -294,6 +326,16 @@ func (c *Client) FetchConfig() (*Config, error) {
 	q.Set("processStartedAt", started)
 	// Binary build id. Unknown query keys are ignored by older Hubs.
 	q.Set("version", ReportedVersion())
+	// Optional image identity from the updater (JARNIS_IMAGE_REF / DIGEST).
+	// Same query transport as uptimeSeconds/version; invalid/missing → omit.
+	if ref, ok, dig, dok := imageCheckinFromEnv(); ok || dok {
+		if ok {
+			q.Set("imageRef", ref)
+		}
+		if dok {
+			q.Set("imageDigest", dig)
+		}
+	}
 	u.RawQuery = q.Encode()
 	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
 	if err != nil {
