@@ -100,6 +100,56 @@ func TestActivateRejectsDowngradeAndSame(t *testing.T) {
 	}
 }
 
+func TestPortalPackV1OverBase(t *testing.T) {
+	// Portal pack_version 1 must activate over embedded base (FromPack=false).
+	ResetForTest()
+	if Current().FromPack {
+		t.Fatal("expected base-only")
+	}
+	if RulesVersion() != cvematch.BaseRulesVersion() {
+		t.Fatalf("base RulesVersion=%s", RulesVersion())
+	}
+	k := newTestKey(t)
+	body := mustPackJSON(t, 1, []map[string]any{sampleRule("p2-14-hit")})
+	sig := signPack(t, k.Priv, body)
+	vr, err := Verify(body, sig, k.ID, hdrVer(1), k.keys())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := ActivateVerified(vr, `"1"`)
+	if err != nil || !ok {
+		t.Fatalf("v1 over base ok=%v err=%v", ok, err)
+	}
+	if !Current().FromPack || RulesVersion() != "1" {
+		t.Fatalf("FromPack=%v version=%s", Current().FromPack, RulesVersion())
+	}
+	res := Matcher().Match(cvematch.Event{Method: "GET", Path: "/p2-14-hit"}, nil)
+	if len(res.Hits) != 1 || res.Hits[0].RuleID != "p2-14-hit" {
+		t.Fatalf("portal matcher hits=%v", res.Hits)
+	}
+	// Same v1 again rejected; pack_version 0 fails Verify; v2 accepted.
+	if ok, _ := ActivateVerified(vr, `"1"`); ok {
+		t.Fatal("repeat v1 must not activate")
+	}
+	body0 := mustPackJSON(t, 0, []map[string]any{sampleRule("p2-14-hit")})
+	sig0 := signPack(t, k.Priv, body0)
+	if _, err := Verify(body0, sig0, k.ID, hdrVer(0), k.keys()); err == nil {
+		t.Fatal("pack_version 0 must fail Verify")
+	}
+	body2 := mustPackJSON(t, 2, []map[string]any{sampleRule("p2-14-hit")})
+	sig2 := signPack(t, k.Priv, body2)
+	vr2, err := Verify(body2, sig2, k.ID, hdrVer(2), k.keys())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := ActivateVerified(vr2, `"2"`); err != nil || !ok {
+		t.Fatalf("v2 after v1 ok=%v err=%v", ok, err)
+	}
+	if RulesVersion() != "2" {
+		t.Fatalf("got %s", RulesVersion())
+	}
+}
+
 func TestActivateNumericNotStringOrder(t *testing.T) {
 	// "9" > "10" as strings; numeric must accept 10 after 9.
 	ResetForTest()

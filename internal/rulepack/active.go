@@ -41,10 +41,13 @@ func init() {
 }
 
 // StoreBase installs the embedded base rules as the active matcher.
+// Version is 0: base is not a portal pack, so a signed portal pack with
+// pack_version 1 may still activate (see ActivateVerified). VersionStr stays
+// BaseRulesVersion() for events/logs while FromPack is false.
 func StoreBase() {
 	active.Store(&Snapshot{
 		Matcher:    cvematch.NewBase(),
-		Version:    cvematch.BasePack().PackVersion,
+		Version:    0,
 		VersionStr: cvematch.BaseRulesVersion(),
 		FromPack:   false,
 	})
@@ -133,16 +136,19 @@ func SetLogf(fn func(string, ...any)) {
 	defaultLogf = fn
 }
 
-// ActivateVerified installs vr when its version is strictly greater than the
-// currently active numeric version. On success etag is stored on the snapshot.
-// Returns activated=false (and keeps the previous pack) when the version is
-// not higher — that is not an error (idempotent fetch / 200 of current).
+// ActivateVerified installs vr when the version policy allows it:
+//   - base only (FromPack=false): any verified portal pack (pack_version ≥ 1)
+//   - portal pack active: only a strictly higher numeric pack_version
+//
+// On success etag is stored on the snapshot. Returns activated=false (and
+// keeps the previous pack) when the version is not accepted — that is not an
+// error (idempotent fetch / 200 of current).
 func ActivateVerified(vr *VerifyResult, etag string) (activated bool, err error) {
 	if vr == nil || vr.Matcher == nil {
 		return false, fmt.Errorf("rulepack: nil verify result")
 	}
 	cur := Current()
-	if vr.Version <= cur.Version {
+	if cur.FromPack && vr.Version <= cur.Version {
 		return false, nil
 	}
 	active.Store(&Snapshot{

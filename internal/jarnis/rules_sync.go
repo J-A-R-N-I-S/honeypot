@@ -102,11 +102,11 @@ func (s *RulesSync) fetchAndApply(rulesVersion, etag string) {
 	}
 	res, err := s.Fetch(etag)
 	if err != nil {
-		Logf("rules fetch failed: %v — keeping last good pack", err)
-		s.mu.Lock()
-		s.startedFetchDone = true
-		s.lastConfigVersion = rulesVersion
-		s.mu.Unlock()
+		// Transport / non-soft HTTP errors: do not mark this rulesVersion as
+		// done, so the next poll retries. Soft outcomes (200/304/204) below
+		// do mark done — including a 200 whose body fails verify — so we do
+		// not re-download the same rejected pack every interval.
+		Logf("rules fetch failed: %v — keeping last good pack; will retry next poll", err)
 		return
 	}
 	now := s.now()

@@ -428,3 +428,159 @@ func TestConfigParsesRulesVersion(t *testing.T) {
 		t.Fatalf("want empty, got %q", cfg2.RulesVersion)
 	}
 }
+
+func TestRulesSyncPortalV1OverBaseAndCache(t *testing.T) {
+	rulepack.ResetForTest()
+	pub, priv, kid := testKey(t)
+	keys := rulepack.TrustedKeys{kid: pub}
+	body := packBody(t, 1, "/v1-hit")
+	sig := sign(priv, body)
+	dir := t.TempDir()
+	cache := filepath.Join(dir, "rules.cache")
+
+	s := &RulesSync{
+		Keys:      keys,
+		CachePath: cache,
+		Fetch: func(string) (*RulesFetch, error) {
+			return &RulesFetch{
+				Outcome: RulesFetchOK, Body: body, ETag: `"1"`,
+				Version: "1", KeyID: kid, Signature: sig,
+			}, nil
+		},
+	}
+	s.Sync("1")
+	if rulepack.RulesVersion() != "1" || !rulepack.Current().FromPack {
+		t.Fatalf("version=%s FromPack=%v", rulepack.RulesVersion(), rulepack.Current().FromPack)
+	}
+	if hits := rulepack.Matcher().Match(cvematch.Event{Path: "/v1-hit"}, nil).Hits; len(hits) != 1 {
+		t.Fatalf("hits=%v", hits)
+	}
+	// Cache restore after reset: v1 activates over base again.
+	rulepack.ResetForTest()
+	s2 := &RulesSync{Keys: keys, CachePath: cache}
+	s2.LoadCache()
+	if rulepack.RulesVersion() != "1" || !rulepack.Current().FromPack {
+		t.Fatalf("cache version=%s FromPack=%v", rulepack.RulesVersion(), rulepack.Current().FromPack)
+	}
+	if hits := rulepack.Matcher().Match(cvematch.Event{Path: "/v1-hit"}, nil).Hits; len(hits) != 1 {
+		t.Fatalf("cache hits=%v", hits)
+	}
+	// After portal v1: same v1 rejected, v2 accepted (via ActivateVerified).
+	body1b := packBody(t, 1, "/other")
+	sig1b := sign(priv, body1b)
+	vr1, err := rulepack.Verify(body1b, sig1b, kid, "1", keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := rulepack.ActivateVerified(vr1, ""); ok {
+		t.Fatal("repeat portal v1 must not activate")
+	}
+	body2 := packBody(t, 2, "/v1-hit")
+	sig2 := sign(priv, body2)
+	vr2, err := rulepack.Verify(body2, sig2, kid, "2", keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := rulepack.ActivateVerified(vr2, ""); err != nil || !ok {
+		t.Fatalf("v2 ok=%v err=%v", ok, err)
+	}
+}
+
+func TestRulesSyncRetriesAfterTransportError(t *testing.T) {
+	rulepack.ResetForTest()
+	pub, priv, kid := testKey(t)
+	keys := rulepack.TrustedKeys{kid: pub}
+	body := packBody(t, 1, "/retry-hit")
+	sig := sign(priv, body)
+	var n atomic.Int32
+	s := &RulesSync{
+		Keys: keys,
+		Fetch: func(string) (*RulesFetch, error) {
+			i := n.Add(1)
+			if i == 1 {
+				return nil, fmt.Errorf("timeout")
+			}
+			return &RulesFetch{
+				Outcome: RulesFetchOK, Body: body, ETag: `"1"`,
+				Version: "1", KeyID: kid, Signature: sig,
+			}, nil
+		},
+	}
+	s.Sync("1") // transport fail — not marked done
+	if rulepack.Current().FromPack {
+		t.Fatal("must stay on base after transport fail")
+	}
+	s.Sync("1") // same rulesVersion retries
+	if n.Load() != 2 {
+		t.Fatalf("fetches=%d want 2", n.Load())
+	}
+	if rulepack.RulesVersion() != "1" {
+		t.Fatalf("version=%s", rulepack.RulesVersion())
+	}
+	s.Sync("1") // success + same version: no third fetch
+	if n.Load() != 2 {
+		t.Fatalf("extra fetch after success: %d", n.Load())
+	}
+}
+
+func TestRulesSyncRetriesOnVersionChangeAfterError(t *testing.T) {
+	rulepack.ResetForTest()
+	pub, priv, kid := testKey(t)
+	keys := rulepack.TrustedKeys{kid: pub}
+	body := packBody(t, 3, "/chg")
+	sig := sign(priv, body)
+	var n atomic.Int32
+	var wantVer atomic.Value
+	wantVer.Store("2")
+	s := &RulesSync{
+		Keys: keys,
+		Fetch: func(string) (*RulesFetch, error) {
+			n.Add(1)
+			v := wantVer.Load().(string)
+			if v == "2" {
+				return nil, &StatusError{Op: "rules", Code: 500, Body: "down"}
+			}
+			return &RulesFetch{
+				Outcome: RulesFetchOK, Body: body, ETag: `"3"`,
+				Version: "3", KeyID: kid, Signature: sig,
+			}, nil
+		},
+	}
+	s.Sync("2") // fail
+	wantVer.Store("3")
+	s.Sync("3") // version change + retry after prior error
+	if n.Load() != 2 {
+		t.Fatalf("fetches=%d", n.Load())
+	}
+	if rulepack.RulesVersion() != "3" {
+		t.Fatalf("version=%s", rulepack.RulesVersion())
+	}
+}
+
+func TestRulesSyncBadPackMarksDoneNoRefetch(t *testing.T) {
+	// A 200 with a bad signature is "done": do not re-fetch every poll.
+	rulepack.ResetForTest()
+	pub, priv, kid := testKey(t)
+	body := packBody(t, 4, "/bad")
+	_ = sign(priv, body)
+	var n atomic.Int32
+	s := &RulesSync{
+		Keys: rulepack.TrustedKeys{kid: pub},
+		Fetch: func(string) (*RulesFetch, error) {
+			n.Add(1)
+			return &RulesFetch{
+				Outcome: RulesFetchOK, Body: body, ETag: `"4"`,
+				Version: "4", KeyID: kid,
+				Signature: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 64)),
+			}, nil
+		},
+	}
+	s.Sync("4")
+	s.Sync("4")
+	if n.Load() != 1 {
+		t.Fatalf("bad pack must not refetch every poll: %d", n.Load())
+	}
+	if rulepack.Current().FromPack {
+		t.Fatal("bad pack must not activate")
+	}
+}
