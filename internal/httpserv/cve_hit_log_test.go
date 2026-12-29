@@ -71,9 +71,6 @@ func TestCVEHitLog4ShellLogAndEvent(t *testing.T) {
 	if got.Raw["rules_version"] != cvematch.BaseRulesVersion() {
 		t.Fatalf("rules_version=%v want %q", got.Raw["rules_version"], cvematch.BaseRulesVersion())
 	}
-
-	// Example line for artifacts / PR body (stable prefix).
-	t.Logf("example_cve_hit_line=%s", strings.TrimSpace(line))
 }
 
 func TestCVEHitLogEscapesControlCharsAndClips(t *testing.T) {
