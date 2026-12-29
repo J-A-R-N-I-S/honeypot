@@ -179,6 +179,74 @@ func compileConds(conds []Condition, ruleID string) ([]compiledCond, string) {
 	return out, ""
 }
 
+// hayCache memoizes path/query/body decode and headers join once per Match.
+// Without this, each rule re-ran rawURLDecode on MaxBody (~16 MiB/Match at
+// MaxRules when the body contains '%'), which broke the 64 MiB budget even
+// with the no-'%' fast-path and a concurrency semaphore.
+type hayCache struct {
+	ev Event
+
+	body, path, query, headers                 []string
+	bodyDone, pathDone, queryDone, headersDone bool
+}
+
+func (h *hayCache) values(field string) []string {
+	switch field {
+	case "body":
+		if !h.bodyDone {
+			h.body = decodeFieldValues(h.ev.Body)
+			h.bodyDone = true
+		}
+		return h.body
+	case "path":
+		if !h.pathDone {
+			h.path = decodeFieldValues(h.ev.Path)
+			h.pathDone = true
+		}
+		return h.path
+	case "query":
+		if !h.queryDone {
+			h.query = decodeFieldValues(h.ev.Query)
+			h.queryDone = true
+		}
+		return h.query
+	case "headers":
+		if !h.headersDone {
+			h.headers = headersFieldValues(h.ev.Headers)
+			h.headersDone = true
+		}
+		return h.headers
+	default:
+		return fieldValues(h.ev, field)
+	}
+}
+
+func decodeFieldValues(raw string) []string {
+	dec := rawURLDecode(raw)
+	if dec == raw {
+		return []string{raw}
+	}
+	return []string{raw, dec}
+}
+
+func headersFieldValues(hdrs map[string]string) []string {
+	if hdrs == nil {
+		return []string{""}
+	}
+	keys := make([]string, 0, len(hdrs))
+	for k := range hdrs {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		return strings.ToLower(keys[i]) < strings.ToLower(keys[j])
+	})
+	lines := make([]string, 0, len(keys))
+	for _, k := range keys {
+		lines = append(lines, strings.ToLower(k)+": "+hdrs[k])
+	}
+	return []string{strings.Join(lines, "\n")}
+}
+
 // Match evaluates all rules against ev. Missing requires skips only that rule.
 func (m *Matcher) Match(ev Event, capabilities []string) Result {
 	if m == nil {
@@ -190,6 +258,7 @@ func (m *Matcher) Match(ev Event, capabilities []string) Result {
 			capSet[c] = true
 		}
 	}
+	hay := &hayCache{ev: ev}
 	var res Result
 	for _, r := range m.rules {
 		if r.skip {
@@ -199,7 +268,7 @@ func (m *Matcher) Match(ev Event, capabilities []string) Result {
 		if skipRequires(r.requires, capSet) {
 			continue
 		}
-		ok, errMsg := ruleMatches(r, ev, &res.Errors)
+		ok, errMsg := ruleMatches(r, hay, &res.Errors)
 		if errMsg != "" {
 			res.Errors = append(res.Errors, errMsg)
 		}
@@ -238,35 +307,35 @@ func skipRequires(needs []string, caps map[string]bool) bool {
 	return false
 }
 
-func ruleMatches(r compiledRule, ev Event, errors *[]string) (bool, string) {
+func ruleMatches(r compiledRule, hay *hayCache, errors *[]string) (bool, string) {
 	hasAll := len(r.all) > 0
 	hasAny := len(r.any) > 0
 	switch {
 	case hasAll && hasAny:
-		a, e1 := groupAll(r.all, ev, errors, r.id)
+		a, e1 := groupAll(r.all, hay, errors, r.id)
 		if e1 != "" {
 			return false, e1
 		}
 		if !a {
 			return false, ""
 		}
-		b, e2 := groupAny(r.any, ev, errors, r.id)
+		b, e2 := groupAny(r.any, hay, errors, r.id)
 		return b, e2
 	case hasAll:
-		return groupAll(r.all, ev, errors, r.id)
+		return groupAll(r.all, hay, errors, r.id)
 	case hasAny:
-		return groupAny(r.any, ev, errors, r.id)
+		return groupAny(r.any, hay, errors, r.id)
 	default:
 		return false, ""
 	}
 }
 
-func groupAll(conds []compiledCond, ev Event, errors *[]string, ruleID string) (bool, string) {
+func groupAll(conds []compiledCond, hay *hayCache, errors *[]string, ruleID string) (bool, string) {
 	if len(conds) == 0 {
 		return false, ""
 	}
 	for _, c := range conds {
-		ok, errNull := condMatch(c, ev, errors, ruleID)
+		ok, errNull := condMatch(c, hay, errors, ruleID)
 		if errNull {
 			return false, ""
 		}
@@ -277,9 +346,9 @@ func groupAll(conds []compiledCond, ev Event, errors *[]string, ruleID string) (
 	return true, ""
 }
 
-func groupAny(conds []compiledCond, ev Event, errors *[]string, ruleID string) (bool, string) {
+func groupAny(conds []compiledCond, hay *hayCache, errors *[]string, ruleID string) (bool, string) {
 	for _, c := range conds {
-		ok, errNull := condMatch(c, ev, errors, ruleID)
+		ok, errNull := condMatch(c, hay, errors, ruleID)
 		if errNull {
 			return false, ""
 		}
@@ -290,13 +359,13 @@ func groupAny(conds []compiledCond, ev Event, errors *[]string, ruleID string) (
 	return false, ""
 }
 
-func condMatch(c compiledCond, ev Event, errors *[]string, ruleID string) (ok bool, errNull bool) {
+func condMatch(c compiledCond, hay *hayCache, errors *[]string, ruleID string) (ok bool, errNull bool) {
 	if c.field == "" || c.op == "" {
 		return false, false
 	}
-	values := fieldValues(ev, c.field)
-	for _, hay := range values {
-		r, null := opMatch(c, hay, errors, ruleID)
+	values := hay.values(c.field)
+	for _, s := range values {
+		r, null := opMatch(c, s, errors, ruleID)
 		if null {
 			return false, true
 		}
@@ -322,21 +391,7 @@ func fieldValues(ev Event, field string) []string {
 	}
 	switch field {
 	case "headers":
-		if ev.Headers == nil {
-			return []string{""}
-		}
-		keys := make([]string, 0, len(ev.Headers))
-		for k := range ev.Headers {
-			keys = append(keys, k)
-		}
-		sort.Slice(keys, func(i, j int) bool {
-			return strings.ToLower(keys[i]) < strings.ToLower(keys[j])
-		})
-		lines := make([]string, 0, len(keys))
-		for _, k := range keys {
-			lines = append(lines, strings.ToLower(k)+": "+ev.Headers[k])
-		}
-		return []string{strings.Join(lines, "\n")}
+		return headersFieldValues(ev.Headers)
 	case "ua":
 		if ev.UA != "" {
 			return []string{ev.UA}
@@ -365,11 +420,7 @@ func fieldValues(ev Event, field string) []string {
 		case "body":
 			raw = ev.Body
 		}
-		dec := rawURLDecode(raw)
-		if dec == raw {
-			return []string{raw}
-		}
-		return []string{raw, dec}
+		return decodeFieldValues(raw)
 	default:
 		return []string{""}
 	}
@@ -409,7 +460,14 @@ func opMatch(c compiledCond, hay string, errors *[]string, ruleID string) (ok bo
 
 // rawURLDecode mirrors PHP rawurldecode: decode %XX, leave '+' as '+',
 // leave incomplete/invalid escapes unchanged.
+// Fast path: no '%' means the input is already final — return it without
+// allocating. Without this, Match on a MaxBody haystack copied 32 KiB once
+// per rule (~16 MiB/Match at MaxRules), which blew the 64 MiB sensor budget
+// under concurrent workers.
 func rawURLDecode(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
