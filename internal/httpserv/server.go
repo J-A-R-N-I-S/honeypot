@@ -21,10 +21,21 @@ import (
 	"github.com/j-a-r-n-i-s/honeypot/internal/queue"
 )
 
-// cveMatcher evaluates built-in base rules on each request. Hits are not logged
-// yet (no CVE log line / pack loading in this package); existing php2shell /
-// node2shell detection and log lines stay unchanged.
+// cveMatcher evaluates built-in base rules on each request. Hits become one
+// `http cve hit` log line each and raw.cve_hits / raw.rules_version on the
+// event (P2-13). Existing php2shell / node2shell detection and log lines stay
+// unchanged. Portal pack loading is a later package.
 var cveMatcher = cvematch.NewBase()
+
+// CVE log clip lengths (before %q). Path and UA match logHit; query uses the
+// path budget; method matches requestDetails (16). Body and headers are not
+// logged (konzept 4.3; headers may carry Cookie/Authorization).
+const (
+	cveLogClipPath   = 200
+	cveLogClipQuery  = 200
+	cveLogClipUA     = 120
+	cveLogClipMethod = 16
+)
 
 // maxConns caps concurrent connections per Server, like the SSH/Telnet cap.
 const maxConns = 64
@@ -189,7 +200,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	if !attack { // php2shell takes precedence
 		nodeKind = node2shellAttempt(r, posted)
 	}
-	_ = matchCVERules(r, posted, attack, nodeKind)
+	cveRes := matchCVERules(r, posted, attack, nodeKind)
 
 	if s.Report != nil {
 		raw := requestDetails(r, posted)
@@ -208,6 +219,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			loginSummary = "Node2Shell probe (" + nodeKind + ")"
 			connSummary = loginSummary
 		}
+		attachCVEHits(raw, cveRes.Hits)
 		if user != "" || pass != "" {
 			s.Report(queue.Event{
 				Service:    "http",
@@ -234,6 +246,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	logHit(src, r, user, pass, attack, nodeKind)
+	logCVEHits(src, r, cveRes.Hits)
 
 	if !allowed {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -516,7 +529,7 @@ func logHit(src string, r *http.Request, user, pass string, attack bool, nodeKin
 }
 
 // matchCVERules runs the built-in CVE matcher on the full posted body (up to
-// 32 KiB). Results are discarded until a later package adds CVE log lines.
+// 32 KiB). Callers attach hits to the event and log one line per hit.
 func matchCVERules(r *http.Request, body []byte, attack bool, nodeKind string) cvematch.Result {
 	ev := cvematch.Event{
 		Method:  r.Method,
@@ -538,4 +551,49 @@ func matchCVERules(r *http.Request, body []byte, attack bool, nodeKind string) c
 		ev.AttackKind = nodeKind
 	}
 	return cveMatcher.Match(ev, cvematch.SensorCaps)
+}
+
+// attachCVEHits sets raw.cve_hits = [{rule, rev}] and raw.rules_version when
+// there is at least one hit. Without hits the map is left unchanged (no empty
+// keys). Sensor sends rule IDs only — no CVE IDs and no confidence (portal
+// P2-15 / credentials.php will resolve those from the pack).
+func attachCVEHits(raw map[string]any, hits []cvematch.Hit) {
+	if len(hits) == 0 {
+		return
+	}
+	out := make([]map[string]any, len(hits))
+	for i, h := range hits {
+		out[i] = map[string]any{"rule": h.RuleID, "rev": h.Rev}
+	}
+	raw["cve_hits"] = out
+	raw["rules_version"] = cvematch.BaseRulesVersion()
+}
+
+// logCVEHits writes one container-log line per CVE match.
+// Konzept 4.3: attacker values (method, path, query, ua) are clipped then %q.
+// cve/kind/confidence come from the built-in rule for the log only; the event
+// stays {rule, rev}. Body and headers are not logged.
+//
+//	http cve hit cve=<ids|-> rule=<id> rev=<n> kind=<kind> confidence=<confidence> rules=<version> ip=<src> method=%q path=%q query=%q ua=%q
+func logCVEHits(src string, r *http.Request, hits []cvematch.Hit) {
+	if len(hits) == 0 {
+		return
+	}
+	method := clip(r.Method, cveLogClipMethod)
+	path := clip(r.URL.Path, cveLogClipPath)
+	query := clip(r.URL.RawQuery, cveLogClipQuery)
+	ua := clip(r.UserAgent(), cveLogClipUA)
+	rules := cvematch.BaseRulesVersion()
+	for _, h := range hits {
+		jarnis.Logf("http cve hit cve=%s rule=%s rev=%d kind=%s confidence=%s rules=%s ip=%s method=%q path=%q query=%q ua=%q",
+			formatCVELogIDs(h.CVE), h.RuleID, h.Rev, h.Kind, h.Confidence, rules, src, method, path, query, ua)
+	}
+}
+
+// formatCVELogIDs joins the rule's CVE IDs. "-" when the rule lists none.
+func formatCVELogIDs(cves []string) string {
+	if len(cves) == 0 {
+		return "-"
+	}
+	return strings.Join(cves, ",")
 }

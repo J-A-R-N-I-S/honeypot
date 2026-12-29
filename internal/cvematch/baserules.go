@@ -2,6 +2,7 @@ package cvematch
 
 import (
 	_ "embed"
+	"strconv"
 	"sync"
 )
 
@@ -25,6 +26,14 @@ func BasePack() *Pack {
 		}
 	})
 	return basePack
+}
+
+// BaseRulesVersion is the rules_version string for the embedded base pack.
+// It is strconv.Itoa of baserules.json pack_version (same field the portal
+// stores as rules_version via (string)($pack['pack_version'] ?? ”)).
+// Single source: BasePack().PackVersion — no second hard-coded literal.
+func BaseRulesVersion() string {
+	return strconv.Itoa(BasePack().PackVersion)
 }
 
 // BaseRulesJSON returns the raw embedded base rules (for tests/size checks).
