@@ -181,7 +181,10 @@ type Config struct {
 	Name                  string          `json:"name"`
 	Status                string          `json:"status"`
 	UpdateIntervalSeconds IntervalSeconds `json:"updateIntervalSeconds"`
-	Services              struct {
+	// RulesVersion is the active portal rule-pack version (P2-14). Absent on
+	// old portals; when empty the sensor never calls rules.php.
+	RulesVersion string `json:"rulesVersion,omitempty"`
+	Services     struct {
 		SSH    ServiceSSH    `json:"ssh"`
 		Telnet ServiceTelnet `json:"telnet"`
 		HTTP   ServiceHTTP   `json:"http"`

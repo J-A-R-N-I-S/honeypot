@@ -110,20 +110,31 @@ func ParsePack(data []byte) (*Pack, error) {
 }
 
 // New builds a matcher from pack. A nil pack uses the embedded base rules.
+// Rules that fail to compile are skipped (see NewStrict for fail-closed).
 func New(pack *Pack) *Matcher {
 	if pack == nil {
 		pack = BasePack()
 	}
-	return compilePack(pack)
+	m, _ := compilePack(pack, false)
+	return m
+}
+
+// NewStrict builds a matcher and fails if any rule cannot be compiled.
+// Used when activating a signed portal pack (reject the whole pack).
+func NewStrict(pack *Pack) (*Matcher, error) {
+	if pack == nil {
+		return nil, fmt.Errorf("cvematch: nil pack")
+	}
+	return compilePack(pack, true)
 }
 
 // NewBase is New(nil): matcher with only the built-in base rules.
 func NewBase() *Matcher { return New(nil) }
 
-func compilePack(pack *Pack) *Matcher {
+func compilePack(pack *Pack, strict bool) (*Matcher, error) {
 	m := &Matcher{}
 	if pack == nil || pack.Rules == nil {
-		return m
+		return m, nil
 	}
 	for _, r := range pack.Rules {
 		cr := compiledRule{
@@ -140,12 +151,15 @@ func compilePack(pack *Pack) *Matcher {
 			cr.any, bad = compileConds(r.Any, r.ID)
 		}
 		if bad != "" {
+			if strict {
+				return nil, fmt.Errorf("%s", bad)
+			}
 			cr.skip = true
 			cr.skipErr = bad
 		}
 		m.rules = append(m.rules, cr)
 	}
-	return m
+	return m, nil
 }
 
 func compileConds(conds []Condition, ruleID string) ([]compiledCond, string) {
