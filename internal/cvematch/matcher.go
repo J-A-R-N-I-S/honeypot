@@ -13,14 +13,6 @@ import (
 	"strings"
 )
 
-// maxConcurrentMatches caps parallel Match calls. After hayCache, the
-// dominant ~16 MiB/Match decode cost is gone; with cache, even 64 concurrent
-// Matches stayed under 64 MiB in measurement. Keep 8 as cheap headroom against
-// residual regex/bitstate allocs and GC delay under httpserv maxConns.
-const maxConcurrentMatches = 8
-
-var matchSem = make(chan struct{}, maxConcurrentMatches)
-
 // Limits from ops/docs/cve-rule-format.md and the honeypot body read path.
 const (
 	MaxField     = 2048
@@ -242,15 +234,10 @@ func headersFieldValues(hdrs map[string]string) []string {
 }
 
 // Match evaluates all rules against ev. Missing requires skips only that rule.
-// Concurrent Matches are limited by maxConcurrentMatches so a full rule pack
-// under httpserv maxConns cannot blow the sensor's 64 MiB memory budget.
 func (m *Matcher) Match(ev Event, capabilities []string) Result {
 	if m == nil {
 		return Result{}
 	}
-	matchSem <- struct{}{}
-	defer func() { <-matchSem }()
-
 	capSet := map[string]bool{}
 	for _, c := range capabilities {
 		if c != "" {
