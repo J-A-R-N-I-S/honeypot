@@ -32,6 +32,7 @@ func TestCVEHitLog4ShellLogAndEvent(t *testing.T) {
 	if line != want {
 		t.Fatalf("log line\n got %q\nwant %q", line, want)
 	}
+	t.Logf("example_cve_hit_line=%s", line)
 	if cvematch.BaseRulesVersion() != "1" {
 		t.Fatalf("example assumes rules=1, BaseRulesVersion=%q", cvematch.BaseRulesVersion())
 	}
