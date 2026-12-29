@@ -87,15 +87,8 @@ func TestMaxPackMemory(t *testing.T) {
 	if h > limitMem {
 		t.Fatalf("HeapInuse peak %d exceeds 64MiB", h)
 	}
-	// Sys is process-wide (includes runtime/OS mappings already present
-	// before the load). Bound the growth from the pre-load baseline so
-	// small runner differences do not flake the absolute Sys ceiling.
-	sysGrowth := s
-	if s >= before.Sys {
-		sysGrowth = s - before.Sys
-	}
-	if sysGrowth > limitMem {
-		t.Fatalf("Sys growth %d exceeds 64MiB (peak %d before %d)", sysGrowth, s, before.Sys)
+	if s > limitMem {
+		t.Fatalf("Sys peak %d exceeds 64MiB", s)
 	}
 }
 
