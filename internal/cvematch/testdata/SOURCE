@@ -1,0 +1,5 @@
+repo: J-A-R-N-I-S/website
+commit: 10182690a7af314f2b43c6bfd8354de18f7405db
+path: tests/fixtures/cve_rule_vectors.json
+blob: 9263d8b08e6769de5777011040a8f1a4087db989
+sha256: dcd871b6c3162172b7ed4329c5e45a49efded612458f1d63487daccde56638b3
