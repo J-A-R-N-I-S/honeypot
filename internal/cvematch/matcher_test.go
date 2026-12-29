@@ -229,6 +229,41 @@ func TestAllAndAnyConjunction(t *testing.T) {
 	}
 }
 
+// TestPercentEncodedFieldsMatchSame checks that Match (via hayCache) still hits
+// the same %-encoded vector examples as before the per-Match decode cache:
+//   - apache-traversal-41773 hit paths /cgi-bin/.%2e/.%2e/etc/passwd and
+//     /icons/%2e%2e/%2e%2e/bin/sh (path raw + decoded haystacks)
+//   - BasePack php-cgi query %ADd+allow_url_include… (baserules_coverage)
+//
+// These go through hayCache.values for path/query; hits must match expectations.
+func TestPercentEncodedFieldsMatchSame(t *testing.T) {
+	raw, err := os.ReadFile("testdata/cve_rule_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pack Pack
+	if err := json.Unmarshal(raw, &pack); err != nil {
+		t.Fatal(err)
+	}
+	m := New(&pack)
+	for _, path := range []string{
+		"/cgi-bin/.%2e/.%2e/etc/passwd",
+		"/icons/%2e%2e/%2e%2e/bin/sh",
+	} {
+		res := m.Match(Event{Method: "GET", Path: path}, []string{"raw_path"})
+		if !hitHas(res, "apache-traversal-41773") {
+			t.Fatalf("apache-traversal-41773 miss for path %q hits=%v errors=%v", path, hitIDs(res), res.Errors)
+		}
+	}
+	// Decoded query must still hit php-cgi-arg (BasePack), same as baserules_coverage.
+	base := NewBase()
+	q := "%ADd+allow_url_include%3d1+%ADd+auto_prepend_file%3dphp://input"
+	res := base.Match(Event{Method: "GET", Path: "/php-cgi/php-cgi.exe", Query: q}, SensorCaps)
+	if !hitHas(res, "php-cgi-arg") {
+		t.Fatalf("php-cgi-arg percent-encoded query miss hits=%v errors=%v", hitIDs(res), res.Errors)
+	}
+}
+
 func hitHas(res Result, id string) bool {
 	for _, h := range res.Hits {
 		if h.RuleID == id {
