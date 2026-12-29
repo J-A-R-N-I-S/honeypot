@@ -1,0 +1,256 @@
+{
+  "pack_version": 1,
+  "created_at": "2026-12-29T00:00:00Z",
+  "rules": [
+    {
+      "id": "php2shell-upload-progress",
+      "rev": 1,
+      "cve": [],
+      "title": "PHP session upload progress (php2shell)",
+      "kind": "probe",
+      "confidence": "high",
+      "service": "http",
+      "requires": [],
+      "all": [
+        {"field": "method", "op": "eq", "value": "POST"},
+        {"field": "header:Content-Type", "op": "contains", "value": "multipart/form-data"},
+        {"field": "body", "op": "contains", "value": "PHP_SESSION_UPLOAD_PROGRESS"}
+      ]
+    },
+    {
+      "id": "php2shell-tag",
+      "rev": 1,
+      "cve": [],
+      "title": "Sensor attack tag php2shell",
+      "kind": "probe",
+      "confidence": "high",
+      "service": "http",
+      "requires": [],
+      "all": [
+        {"field": "attack", "op": "eq", "value": "php2shell"}
+      ]
+    },
+    {
+      "id": "node2shell-brotli",
+      "rev": 1,
+      "cve": ["CVE-2026-111497"],
+      "title": "Node2Shell Brotli body (CVE-2026-111497)",
+      "kind": "exploit",
+      "confidence": "medium",
+      "service": "http",
+      "requires": [],
+      "all": [
+        {"field": "header:Content-Encoding", "op": "regex", "value": "(?i)(?:^|,)[ \\t]*br[ \\t]*(?:,|$)"},
+        {"field": "body", "op": "regex", "value": ".|\\n"}
+      ],
+      "any": [
+        {"field": "method", "op": "eq", "value": "POST"},
+        {"field": "method", "op": "eq", "value": "PUT"}
+      ]
+    },
+    {
+      "id": "node2shell-brotli-tag",
+      "rev": 1,
+      "cve": ["CVE-2026-111497"],
+      "title": "Node2Shell Brotli (CVE-2026-111497)",
+      "kind": "exploit",
+      "confidence": "medium",
+      "service": "http",
+      "requires": [],
+      "all": [
+        {"field": "attack", "op": "eq", "value": "node2shell"},
+        {"field": "attack_kind", "op": "eq", "value": "brotli"}
+      ]
+    },
+    {
+      "id": "node2shell-rce",
+      "rev": 1,
+      "cve": [],
+      "title": "Node2Shell RCE markers",
+      "kind": "exploit",
+      "confidence": "medium",
+      "service": "http",
+      "requires": [],
+      "any": [
+        {"field": "body", "op": "contains", "value": "child_process"},
+        {"field": "body", "op": "contains", "value": "require("},
+        {"field": "body", "op": "contains", "value": "process.mainModule"},
+        {"field": "body", "op": "contains", "value": "execSync"},
+        {"field": "query", "op": "contains", "value": "child_process"},
+        {"field": "query", "op": "contains", "value": "require("},
+        {"field": "query", "op": "contains", "value": "process.mainModule"},
+        {"field": "query", "op": "contains", "value": "execSync"}
+      ]
+    },
+    {
+      "id": "node2shell-proto",
+      "rev": 1,
+      "cve": [],
+      "title": "Node2Shell prototype pollution markers",
+      "kind": "exploit",
+      "confidence": "medium",
+      "service": "http",
+      "requires": [],
+      "any": [
+        {"field": "body", "op": "contains", "value": "__proto__"},
+        {"field": "body", "op": "contains", "value": "constructor[prototype]"},
+        {"field": "body", "op": "contains", "value": "constructor.prototype"},
+        {"field": "query", "op": "contains", "value": "__proto__"},
+        {"field": "query", "op": "contains", "value": "constructor[prototype]"},
+        {"field": "query", "op": "contains", "value": "constructor.prototype"}
+      ]
+    },
+    {
+      "id": "node2shell-rsc",
+      "rev": 1,
+      "cve": [],
+      "title": "Node2Shell React Server Components markers",
+      "kind": "probe",
+      "confidence": "medium",
+      "service": "http",
+      "requires": [],
+      "any": [
+        {"field": "header:Next-Action", "op": "regex", "value": ".|\\n"},
+        {"field": "header:Next-Router-State-Tree", "op": "regex", "value": ".|\\n"},
+        {"field": "header:RSC", "op": "eq", "value": "1"},
+        {"field": "header:Content-Type", "op": "contains", "value": "text/x-component"},
+        {"field": "body", "op": "contains", "value": "$ACTION_"},
+        {"field": "body", "op": "contains", "value": "\"$@"},
+        {"field": "body", "op": "contains", "value": "\"then\":\"$"}
+      ]
+    },
+    {
+      "id": "node2shell-probe",
+      "rev": 1,
+      "cve": [],
+      "title": "Node2Shell Next.js probe paths",
+      "kind": "probe",
+      "confidence": "low",
+      "service": "http",
+      "requires": [],
+      "any": [
+        {"field": "path", "op": "prefix", "value": "/_next/"},
+        {"field": "path", "op": "prefix", "value": "/__nextjs_original-stack-frame"}
+      ]
+    },
+    {
+      "id": "log4shell",
+      "rev": 1,
+      "cve": ["CVE-2021-44228"],
+      "title": "Log4Shell (Apache Log4j)",
+      "kind": "exploit",
+      "confidence": "high",
+      "service": "http",
+      "requires": [],
+      "any": [
+        {"field": "headers", "op": "regex", "value": "(?i)\\$\\{(?:jndi|\\$\\{|lower:|upper:|::-j)"},
+        {"field": "ua", "op": "regex", "value": "(?i)\\$\\{(?:jndi|\\$\\{|lower:|upper:|::-j)"},
+        {"field": "body", "op": "regex", "value": "(?i)\\$\\{(?:jndi|\\$\\{|lower:|upper:|::-j)"},
+        {"field": "query", "op": "regex", "value": "(?i)\\$\\{(?:jndi|\\$\\{|lower:|upper:|::-j)"},
+        {"field": "path", "op": "regex", "value": "(?i)\\$\\{(?:jndi|\\$\\{|lower:|upper:|::-j)"}
+      ]
+    },
+    {
+      "id": "shellshock",
+      "rev": 1,
+      "cve": ["CVE-2014-6271"],
+      "title": "Shellshock (Bash)",
+      "kind": "exploit",
+      "confidence": "high",
+      "service": "http",
+      "requires": [],
+      "any": [
+        {"field": "headers", "op": "regex", "value": "(?i)\\(\\)[ \\t\\r\\n\\f]*\\{[ \\t\\r\\n\\f]*:?[ \\t\\r\\n\\f]{0,1};?[ \\t\\r\\n\\f]{0,1}\\}[ \\t\\r\\n\\f]{0,1};"},
+        {"field": "ua", "op": "regex", "value": "(?i)\\(\\)[ \\t\\r\\n\\f]*\\{[ \\t\\r\\n\\f]*:?[ \\t\\r\\n\\f]{0,1};?[ \\t\\r\\n\\f]{0,1}\\}[ \\t\\r\\n\\f]{0,1};"},
+        {"field": "body", "op": "regex", "value": "(?i)\\(\\)[ \\t\\r\\n\\f]*\\{[ \\t\\r\\n\\f]*:?[ \\t\\r\\n\\f]{0,1};?[ \\t\\r\\n\\f]{0,1}\\}[ \\t\\r\\n\\f]{0,1};"},
+        {"field": "query", "op": "regex", "value": "(?i)\\(\\)[ \\t\\r\\n\\f]*\\{[ \\t\\r\\n\\f]*:?[ \\t\\r\\n\\f]{0,1};?[ \\t\\r\\n\\f]{0,1}\\}[ \\t\\r\\n\\f]{0,1};"},
+        {"field": "path", "op": "regex", "value": "(?i)\\(\\)[ \\t\\r\\n\\f]*\\{[ \\t\\r\\n\\f]*:?[ \\t\\r\\n\\f]{0,1};?[ \\t\\r\\n\\f]{0,1}\\}[ \\t\\r\\n\\f]{0,1};"}
+      ]
+    },
+    {
+      "id": "spring4shell",
+      "rev": 1,
+      "cve": ["CVE-2022-22965"],
+      "title": "Spring4Shell",
+      "kind": "exploit",
+      "confidence": "high",
+      "service": "http",
+      "requires": [],
+      "any": [
+        {"field": "headers", "op": "regex", "value": "(?i)class\\.module\\.classLoader"},
+        {"field": "ua", "op": "regex", "value": "(?i)class\\.module\\.classLoader"},
+        {"field": "body", "op": "regex", "value": "(?i)class\\.module\\.classLoader"},
+        {"field": "query", "op": "regex", "value": "(?i)class\\.module\\.classLoader"},
+        {"field": "path", "op": "regex", "value": "(?i)class\\.module\\.classLoader"}
+      ]
+    },
+    {
+      "id": "confluence-ognl",
+      "rev": 1,
+      "cve": ["CVE-2022-26134"],
+      "title": "Confluence OGNL injection",
+      "kind": "exploit",
+      "confidence": "high",
+      "service": "http",
+      "requires": [],
+      "any": [
+        {"field": "path", "op": "regex", "value": "(?i)\\$\\{.*(?:Runtime|exec|ognl|@java)"}
+      ]
+    },
+    {
+      "id": "struts-ognl",
+      "rev": 1,
+      "cve": ["CVE-2017-5638"],
+      "title": "Apache Struts OGNL (Content-Type)",
+      "kind": "exploit",
+      "confidence": "high",
+      "service": "http",
+      "requires": [],
+      "any": [
+        {"field": "header:Content-Type", "op": "regex", "value": "(?i)%\\{"}
+      ]
+    },
+    {
+      "id": "apache-traversal-41773",
+      "rev": 1,
+      "cve": ["CVE-2021-41773"],
+      "title": "Apache HTTP Server Path Traversal",
+      "kind": "exploit",
+      "confidence": "high",
+      "service": "http",
+      "requires": ["raw_path"],
+      "all": [
+        {"field": "method", "op": "eq", "value": "GET"}
+      ],
+      "any": [
+        {"field": "path", "op": "regex", "value": "(?i)^/(cgi-bin|icons)/(.*/)?(\\.\\./|%2e%2e/|%2e\\./|\\.%2e/)"}
+      ]
+    },
+    {
+      "id": "php-cgi-arg",
+      "rev": 1,
+      "cve": ["CVE-2024-4577"],
+      "title": "PHP-CGI argument injection",
+      "kind": "exploit",
+      "confidence": "high",
+      "service": "http",
+      "requires": [],
+      "any": [
+        {"field": "query", "op": "regex", "value": "(?i)(?:%AD|^-)[ds]\\+?[ \\t\\r\\n\\f]*(?:allow_url_include|auto_prepend_file)"}
+      ]
+    },
+    {
+      "id": "spring-gateway",
+      "rev": 1,
+      "cve": ["CVE-2022-22947"],
+      "title": "Spring Cloud Gateway code injection",
+      "kind": "exploit",
+      "confidence": "medium",
+      "service": "http",
+      "requires": [],
+      "any": [
+        {"field": "path", "op": "regex", "value": "(?i)/actuator/gateway/routes"}
+      ]
+    }
+  ]
+}

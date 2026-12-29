@@ -15,10 +15,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/j-a-r-n-i-s/honeypot/internal/cvematch"
 	"github.com/j-a-r-n-i-s/honeypot/internal/jarnis"
 	"github.com/j-a-r-n-i-s/honeypot/internal/netaddr"
 	"github.com/j-a-r-n-i-s/honeypot/internal/queue"
 )
+
+// cveMatcher evaluates built-in base rules on each request. Hits are not logged
+// yet (no CVE log line / pack loading in this package); existing php2shell /
+// node2shell detection and log lines stay unchanged.
+var cveMatcher = cvematch.NewBase()
 
 // maxConns caps concurrent connections per Server, like the SSH/Telnet cap.
 const maxConns = 64
@@ -183,6 +189,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	if !attack { // php2shell takes precedence
 		nodeKind = node2shellAttempt(r, posted)
 	}
+	_ = matchCVERules(r, posted, attack, nodeKind)
 
 	if s.Report != nil {
 		raw := requestDetails(r, posted)
@@ -506,4 +513,29 @@ func logHit(src string, r *http.Request, user, pass string, attack bool, nodeKin
 	default:
 		jarnis.Logf("http hit %s %s path=%q ua=%q", src, r.Method, path, ua)
 	}
+}
+
+// matchCVERules runs the built-in CVE matcher on the full posted body (up to
+// 32 KiB). Results are discarded until a later package adds CVE log lines.
+func matchCVERules(r *http.Request, body []byte, attack bool, nodeKind string) cvematch.Result {
+	ev := cvematch.Event{
+		Method:  r.Method,
+		Path:    r.URL.Path,
+		Query:   r.URL.RawQuery,
+		Body:    string(body),
+		UA:      r.UserAgent(),
+		Headers: map[string]string{},
+	}
+	for k, vs := range r.Header {
+		if len(vs) > 0 {
+			ev.Headers[k] = vs[0]
+		}
+	}
+	if attack {
+		ev.Attack = "php2shell"
+	} else if nodeKind != "" {
+		ev.Attack = "node2shell"
+		ev.AttackKind = nodeKind
+	}
+	return cveMatcher.Match(ev, cvematch.SensorCaps)
 }
