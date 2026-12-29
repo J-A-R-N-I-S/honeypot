@@ -19,13 +19,12 @@ import (
 	"github.com/j-a-r-n-i-s/honeypot/internal/jarnis"
 	"github.com/j-a-r-n-i-s/honeypot/internal/netaddr"
 	"github.com/j-a-r-n-i-s/honeypot/internal/queue"
+	"github.com/j-a-r-n-i-s/honeypot/internal/rulepack"
 )
 
-// cveMatcher evaluates built-in base rules on each request. Hits become one
-// `http cve hit` log line each and raw.cve_hits / raw.rules_version on the
-// event (P2-13). Existing php2shell / node2shell detection and log lines stay
-// unchanged. Portal pack loading is a later package.
-var cveMatcher = cvematch.NewBase()
+// Active CVE matcher comes from rulepack (base at boot; portal packs swap via
+// atomic.Pointer). Hits become one `http cve hit` log line each and
+// raw.cve_hits / raw.rules_version on the event (P2-13/P2-14).
 
 // CVE log clip lengths (before %q). Path and UA match logHit; query uses the
 // path budget; method matches requestDetails (16). Body and headers are not
@@ -550,7 +549,7 @@ func matchCVERules(r *http.Request, body []byte, attack bool, nodeKind string) c
 		ev.Attack = "node2shell"
 		ev.AttackKind = nodeKind
 	}
-	return cveMatcher.Match(ev, cvematch.SensorCaps)
+	return rulepack.Matcher().Match(ev, cvematch.SensorCaps)
 }
 
 // attachCVEHits sets raw.cve_hits = [{rule, rev}] and raw.rules_version when
@@ -566,12 +565,12 @@ func attachCVEHits(raw map[string]any, hits []cvematch.Hit) {
 		out[i] = map[string]any{"rule": h.RuleID, "rev": h.Rev}
 	}
 	raw["cve_hits"] = out
-	raw["rules_version"] = cvematch.BaseRulesVersion()
+	raw["rules_version"] = rulepack.RulesVersion()
 }
 
 // logCVEHits writes one container-log line per CVE match.
 // Konzept 4.3: attacker values (method, path, query, ua) are clipped then %q.
-// cve/kind/confidence come from the built-in rule for the log only; the event
+// cve/kind/confidence come from the active rule for the log only; the event
 // stays {rule, rev}. Body and headers are not logged.
 //
 //	http cve hit cve=<ids|-> rule=<id> rev=<n> kind=<kind> confidence=<confidence> rules=<version> ip=<src> method=%q path=%q query=%q ua=%q
@@ -583,7 +582,7 @@ func logCVEHits(src string, r *http.Request, hits []cvematch.Hit) {
 	path := clip(r.URL.Path, cveLogClipPath)
 	query := clip(r.URL.RawQuery, cveLogClipQuery)
 	ua := clip(r.UserAgent(), cveLogClipUA)
-	rules := cvematch.BaseRulesVersion()
+	rules := rulepack.RulesVersion()
 	for _, h := range hits {
 		jarnis.Logf("http cve hit cve=%s rule=%s rev=%d kind=%s confidence=%s rules=%s ip=%s method=%q path=%q query=%q ua=%q",
 			formatCVELogIDs(h.CVE), h.RuleID, h.Rev, h.Kind, h.Confidence, rules, src, method, path, query, ua)

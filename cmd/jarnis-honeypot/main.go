@@ -19,6 +19,7 @@ import (
 	"github.com/j-a-r-n-i-s/honeypot/internal/mailserv"
 	"github.com/j-a-r-n-i-s/honeypot/internal/probe"
 	"github.com/j-a-r-n-i-s/honeypot/internal/queue"
+	"github.com/j-a-r-n-i-s/honeypot/internal/rulepack"
 	"github.com/j-a-r-n-i-s/honeypot/internal/sshserv"
 	"github.com/j-a-r-n-i-s/honeypot/internal/telserv"
 	"github.com/j-a-r-n-i-s/honeypot/internal/tlscert"
@@ -243,15 +244,25 @@ func main() {
 		sshVersionEnv = ""
 	}
 
+	rulepack.SetLogf(jarnis.Logf)
+
+	var rulesSync *jarnis.RulesSync // set after cachePath is known
+	// skipRulesSync: config LoadCache must not count as the start rules fetch
+	// (that needs a live config poll). Live Apply clears this flag.
+	skipRulesSync := true
+
 	apply := func(cfg *jarnis.Config) {
 		mu.Lock()
-		defer mu.Unlock()
 		if v := cfg.Services.SSH.ServerVersion; v != "" && !sshserv.ValidVersion(v) {
 			log.Printf("ignoring invalid config services.ssh.serverVersion %q", v)
 		}
 		live = *cfg
 		interval = int(cfg.UpdateIntervalSeconds.Clamp())
+		mu.Unlock()
 		// Identity is NOT taken from here: see Poller.SetIdentity.
+		if !skipRulesSync && rulesSync != nil {
+			rulesSync.Sync(cfg.RulesVersion)
+		}
 	}
 	bannerSSH := func() string {
 		mu.RLock()
@@ -292,6 +303,17 @@ func main() {
 	case "off", "none":
 		cachePath = ""
 	}
+	rulesPath := ""
+	if cachePath != "" {
+		rulesPath = jarnis.RulesCachePathBeside(cachePath)
+	}
+	rulesSync = &jarnis.RulesSync{
+		Fetch:     cli.FetchRules,
+		CachePath: rulesPath,
+	}
+	// Last good signed pack first (full re-verify); bad cache → base rules.
+	rulesSync.LoadCache()
+
 	auth := &jarnis.AuthWatch{}
 	poller := &jarnis.Poller{
 		Auth:        auth,
@@ -308,6 +330,7 @@ func main() {
 	// Last good config first (banners, designs — never the honeypot ID), so
 	// the listeners have the right look even when the API is unreachable.
 	poller.LoadCache()
+	skipRulesSync = false
 
 	// H1: the heartbeat is only refreshed while all three listeners accept.
 	listeners := health.NewTracker("ssh", "telnet", "http")
