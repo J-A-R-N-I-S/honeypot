@@ -10,7 +10,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,15 +27,14 @@ import (
 // unchanged. Portal pack loading is a later package.
 var cveMatcher = cvematch.NewBase()
 
-// CVE log clip lengths (before %q). Aligned with logHit for path/ua; query,
-// body, and headers use the same budget so a single hostile field cannot
-// dominate the line.
+// CVE log clip lengths (before %q). Path and UA match logHit; query uses the
+// path budget; method matches requestDetails (16). Body and headers are not
+// logged (konzept 4.3; headers may carry Cookie/Authorization).
 const (
-	cveLogClipPath    = 200
-	cveLogClipQuery   = 200
-	cveLogClipUA      = 120
-	cveLogClipBody    = 200
-	cveLogClipHeaders = 200
+	cveLogClipPath   = 200
+	cveLogClipQuery  = 200
+	cveLogClipUA     = 120
+	cveLogClipMethod = 16
 )
 
 // maxConns caps concurrent connections per Server, like the SSH/Telnet cap.
@@ -248,7 +246,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	logHit(src, r, user, pass, attack, nodeKind)
-	logCVEHits(src, r, posted, cveRes.Hits)
+	logCVEHits(src, r, cveRes.Hits)
 
 	if !allowed {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -571,44 +569,31 @@ func attachCVEHits(raw map[string]any, hits []cvematch.Hit) {
 	raw["rules_version"] = cvematch.BaseRulesVersion()
 }
 
-// logCVEHits writes one container-log line per CVE match. Format (konzept /
-// existing http hit style): trusted fields plain, attacker values clipped then
-// %q so newlines/control bytes cannot split the line.
+// logCVEHits writes one container-log line per CVE match.
+// Konzept 4.3: attacker values (method, path, query, ua) are clipped then %q.
+// cve/kind/confidence come from the built-in rule for the log only; the event
+// stays {rule, rev}. Body and headers are not logged.
 //
-//	http cve hit rule=<id> rev=<n> <src> <method> path=%q query=%q ua=%q body=%q headers=%q
-func logCVEHits(src string, r *http.Request, body []byte, hits []cvematch.Hit) {
+//	http cve hit cve=<ids|-> rule=<id> rev=<n> kind=<kind> confidence=<confidence> rules=<version> ip=<src> method=%q path=%q query=%q ua=%q
+func logCVEHits(src string, r *http.Request, hits []cvematch.Hit) {
 	if len(hits) == 0 {
 		return
 	}
+	method := clip(r.Method, cveLogClipMethod)
 	path := clip(r.URL.Path, cveLogClipPath)
 	query := clip(r.URL.RawQuery, cveLogClipQuery)
 	ua := clip(r.UserAgent(), cveLogClipUA)
-	bodyStr := clip(string(body), cveLogClipBody)
-	hdrs := clip(formatCVELogHeaders(r), cveLogClipHeaders)
+	rules := cvematch.BaseRulesVersion()
 	for _, h := range hits {
-		jarnis.Logf("http cve hit rule=%s rev=%d %s %s path=%q query=%q ua=%q body=%q headers=%q",
-			h.RuleID, h.Rev, src, r.Method, path, query, ua, bodyStr, hdrs)
+		jarnis.Logf("http cve hit cve=%s rule=%s rev=%d kind=%s confidence=%s rules=%s ip=%s method=%q path=%q query=%q ua=%q",
+			formatCVELogIDs(h.CVE), h.RuleID, h.Rev, h.Kind, h.Confidence, rules, src, method, path, query, ua)
 	}
 }
 
-// formatCVELogHeaders joins request headers as Name=value; sorted by name for
-// stable logs. First value of each header only.
-func formatCVELogHeaders(r *http.Request) string {
-	if len(r.Header) == 0 {
-		return ""
+// formatCVELogIDs joins the rule's CVE IDs. "-" when the rule lists none.
+func formatCVELogIDs(cves []string) string {
+	if len(cves) == 0 {
+		return "-"
 	}
-	names := make([]string, 0, len(r.Header))
-	for name := range r.Header {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	parts := make([]string, 0, len(names))
-	for _, name := range names {
-		vs := r.Header[name]
-		if len(vs) == 0 {
-			continue
-		}
-		parts = append(parts, name+"="+vs[0])
-	}
-	return strings.Join(parts, "; ")
+	return strings.Join(cves, ",")
 }
