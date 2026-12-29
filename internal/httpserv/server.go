@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,10 +22,22 @@ import (
 	"github.com/j-a-r-n-i-s/honeypot/internal/queue"
 )
 
-// cveMatcher evaluates built-in base rules on each request. Hits are not logged
-// yet (no CVE log line / pack loading in this package); existing php2shell /
-// node2shell detection and log lines stay unchanged.
+// cveMatcher evaluates built-in base rules on each request. Hits become one
+// `http cve hit` log line each and raw.cve_hits / raw.rules_version on the
+// event (P2-13). Existing php2shell / node2shell detection and log lines stay
+// unchanged. Portal pack loading is a later package.
 var cveMatcher = cvematch.NewBase()
+
+// CVE log clip lengths (before %q). Aligned with logHit for path/ua; query,
+// body, and headers use the same budget so a single hostile field cannot
+// dominate the line.
+const (
+	cveLogClipPath    = 200
+	cveLogClipQuery   = 200
+	cveLogClipUA      = 120
+	cveLogClipBody    = 200
+	cveLogClipHeaders = 200
+)
 
 // maxConns caps concurrent connections per Server, like the SSH/Telnet cap.
 const maxConns = 64
@@ -189,7 +202,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	if !attack { // php2shell takes precedence
 		nodeKind = node2shellAttempt(r, posted)
 	}
-	_ = matchCVERules(r, posted, attack, nodeKind)
+	cveRes := matchCVERules(r, posted, attack, nodeKind)
 
 	if s.Report != nil {
 		raw := requestDetails(r, posted)
@@ -208,6 +221,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			loginSummary = "Node2Shell probe (" + nodeKind + ")"
 			connSummary = loginSummary
 		}
+		attachCVEHits(raw, cveRes.Hits)
 		if user != "" || pass != "" {
 			s.Report(queue.Event{
 				Service:    "http",
@@ -234,6 +248,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	logHit(src, r, user, pass, attack, nodeKind)
+	logCVEHits(src, r, posted, cveRes.Hits)
 
 	if !allowed {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -516,7 +531,7 @@ func logHit(src string, r *http.Request, user, pass string, attack bool, nodeKin
 }
 
 // matchCVERules runs the built-in CVE matcher on the full posted body (up to
-// 32 KiB). Results are discarded until a later package adds CVE log lines.
+// 32 KiB). Callers attach hits to the event and log one line per hit.
 func matchCVERules(r *http.Request, body []byte, attack bool, nodeKind string) cvematch.Result {
 	ev := cvematch.Event{
 		Method:  r.Method,
@@ -538,4 +553,62 @@ func matchCVERules(r *http.Request, body []byte, attack bool, nodeKind string) c
 		ev.AttackKind = nodeKind
 	}
 	return cveMatcher.Match(ev, cvematch.SensorCaps)
+}
+
+// attachCVEHits sets raw.cve_hits = [{rule, rev}] and raw.rules_version when
+// there is at least one hit. Without hits the map is left unchanged (no empty
+// keys). Sensor sends rule IDs only — no CVE IDs and no confidence (portal
+// P2-15 / credentials.php will resolve those from the pack).
+func attachCVEHits(raw map[string]any, hits []cvematch.Hit) {
+	if len(hits) == 0 {
+		return
+	}
+	out := make([]map[string]any, len(hits))
+	for i, h := range hits {
+		out[i] = map[string]any{"rule": h.RuleID, "rev": h.Rev}
+	}
+	raw["cve_hits"] = out
+	raw["rules_version"] = cvematch.BaseRulesVersion()
+}
+
+// logCVEHits writes one container-log line per CVE match. Format (konzept /
+// existing http hit style): trusted fields plain, attacker values clipped then
+// %q so newlines/control bytes cannot split the line.
+//
+//	http cve hit rule=<id> rev=<n> <src> <method> path=%q query=%q ua=%q body=%q headers=%q
+func logCVEHits(src string, r *http.Request, body []byte, hits []cvematch.Hit) {
+	if len(hits) == 0 {
+		return
+	}
+	path := clip(r.URL.Path, cveLogClipPath)
+	query := clip(r.URL.RawQuery, cveLogClipQuery)
+	ua := clip(r.UserAgent(), cveLogClipUA)
+	bodyStr := clip(string(body), cveLogClipBody)
+	hdrs := clip(formatCVELogHeaders(r), cveLogClipHeaders)
+	for _, h := range hits {
+		jarnis.Logf("http cve hit rule=%s rev=%d %s %s path=%q query=%q ua=%q body=%q headers=%q",
+			h.RuleID, h.Rev, src, r.Method, path, query, ua, bodyStr, hdrs)
+	}
+}
+
+// formatCVELogHeaders joins request headers as Name=value; sorted by name for
+// stable logs. First value of each header only.
+func formatCVELogHeaders(r *http.Request) string {
+	if len(r.Header) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(r.Header))
+	for name := range r.Header {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		vs := r.Header[name]
+		if len(vs) == 0 {
+			continue
+		}
+		parts = append(parts, name+"="+vs[0])
+	}
+	return strings.Join(parts, "; ")
 }

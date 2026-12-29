@@ -43,9 +43,9 @@ func TestMatchCVERulesFullBody32KiB(t *testing.T) {
 	}
 
 	// Through the real handler: POST deep payload; matcher runs inside handle
-	// (results discarded there, but body read + matchCVERules must not panic
-	// and detection path stays intact). Also call matchCVERules on the same
-	// bytes the handler would have read via readLimitedPost.
+	// (body read + matchCVERules must not panic; detection path stays intact).
+	// Also call matchCVERules on the same bytes the handler would have read
+	// via readLimitedPost.
 	var got queue.Event
 	s := &Server{Report: func(ev queue.Event) { got = ev }}
 	req := httptest.NewRequest(http.MethodPost, "/api", bytes.NewReader(bodyHit))
