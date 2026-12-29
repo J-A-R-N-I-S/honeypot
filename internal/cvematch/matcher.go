@@ -13,6 +13,15 @@ import (
 	"strings"
 )
 
+// maxConcurrentMatches caps parallel Match calls. A max-pack Match used to
+// allocate ~16–17 MiB (rawURLDecode copied MaxBody once per rule); 64 parallel
+// workers (httpserv maxConns) pushed HeapInuse/Sys past 64 MiB. With the
+// decode fast-path, residual per-Match allocs still scale with concurrency;
+// 8 keeps peaks under the 64 MiB absolute budget with headroom for GC delay.
+const maxConcurrentMatches = 8
+
+var matchSem = make(chan struct{}, maxConcurrentMatches)
+
 // Limits from ops/docs/cve-rule-format.md and the honeypot body read path.
 const (
 	MaxField     = 2048
@@ -166,10 +175,15 @@ func compileConds(conds []Condition, ruleID string) ([]compiledCond, string) {
 }
 
 // Match evaluates all rules against ev. Missing requires skips only that rule.
+// Concurrent Matches are limited by maxConcurrentMatches so a full rule pack
+// under httpserv maxConns cannot blow the sensor's 64 MiB memory budget.
 func (m *Matcher) Match(ev Event, capabilities []string) Result {
 	if m == nil {
 		return Result{}
 	}
+	matchSem <- struct{}{}
+	defer func() { <-matchSem }()
+
 	capSet := map[string]bool{}
 	for _, c := range capabilities {
 		if c != "" {
@@ -395,7 +409,14 @@ func opMatch(c compiledCond, hay string, errors *[]string, ruleID string) (ok bo
 
 // rawURLDecode mirrors PHP rawurldecode: decode %XX, leave '+' as '+',
 // leave incomplete/invalid escapes unchanged.
+// Fast path: no '%' means the input is already final — return it without
+// allocating. Without this, Match on a MaxBody haystack copied 32 KiB once
+// per rule (~16 MiB/Match at MaxRules), which blew the 64 MiB sensor budget
+// under concurrent workers.
 func rawURLDecode(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {

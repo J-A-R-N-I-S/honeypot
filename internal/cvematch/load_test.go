@@ -162,3 +162,53 @@ func maxPack(t *testing.T) (*Pack, []byte, int) {
 func jsonMarshalPack(p *Pack) ([]byte, error) {
 	return json.Marshal(p)
 }
+
+// maxPackMatcher builds the same near-max pack used by TestMaxPackMemory for benches.
+func maxPackMatcher(b *testing.B) (*Matcher, string) {
+	b.Helper()
+	const log4 = `(?i)\$\{(?:jndi|\$\{|lower:|upper:|::-j)`
+	rules := make([]Rule, 0, MaxRules)
+	for i := 0; i < MaxRules; i++ {
+		pad := strings.Repeat("P", 820) + fmt.Sprintf("-%03d", i)
+		rules = append(rules, Rule{
+			ID: fmt.Sprintf("load-%03d", i), Rev: 1, CVE: []string{"CVE-2024-0001"},
+			Title: "load " + pad, Kind: "probe", Confidence: "low", Service: "http",
+			Any: []Condition{
+				{Field: "body", Op: "regex", Value: log4},
+				{Field: "headers", Op: "regex", Value: log4},
+				{Field: "path", Op: "regex", Value: log4},
+				{Field: "ua", Op: "eq", Value: "load-test"},
+			},
+		})
+	}
+	m := New(&Pack{PackVersion: 1, CreatedAt: "2026-12-29T00:00:00Z", Rules: rules})
+	return m, strings.Repeat("Z", MaxBody)
+}
+
+func BenchmarkMatchMaxPackSerial(b *testing.B) {
+	m, body := maxPackMatcher(b)
+	ev := Event{
+		Method: "POST", Path: "/p/0", Query: "q=1", Body: body,
+		UA: "load-test", Headers: map[string]string{"Content-Type": "text/plain"},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = m.Match(ev, SensorCaps)
+	}
+}
+
+func BenchmarkMatchMaxPackParallel(b *testing.B) {
+	m, body := maxPackMatcher(b)
+	ev := Event{
+		Method: "POST", Path: "/p/0", Query: "q=1", Body: body,
+		UA: "load-test", Headers: map[string]string{"Content-Type": "text/plain"},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_ = m.Match(ev, SensorCaps)
+		}
+	})
+}
