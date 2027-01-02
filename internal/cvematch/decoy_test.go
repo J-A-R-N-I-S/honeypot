@@ -72,7 +72,7 @@ func tooManyHeadersJSON(t *testing.T) string {
 	return string(b)
 }
 
-func TestInvalidDecoyDiscardsOnlyThatRule(t *testing.T) {
+func TestInvalidDecoyDropsAnswerKeepsRule(t *testing.T) {
 	cases := []struct {
 		name  string
 		decoy any
@@ -123,11 +123,17 @@ func TestInvalidDecoyDiscardsOnlyThatRule(t *testing.T) {
 				t.Fatalf("NewStrict must keep pack active when only decoy_response is invalid: %v", err)
 			}
 			bad := m.Match(Event{Method: "GET", Path: "/bad"}, nil)
-			if hitHas(bad, "bad-decoy") {
-				t.Fatalf("invalid decoy rule must be discarded, hits=%v", hitIDs(bad))
+			if !hitHas(bad, "bad-decoy") {
+				t.Fatalf("rule must still match after invalid decoy, hits=%v errors=%v", hitIDs(bad), bad.Errors)
+			}
+			if len(bad.Hits) != 1 || bad.Hits[0].RuleID != "bad-decoy" || len(bad.Hits[0].CVE) != 1 || bad.Hits[0].CVE[0] != "CVE-2099-0001" {
+				t.Fatalf("hit identity: %#v", bad.Hits)
 			}
 			if bad.Decoy != nil {
-				t.Fatal("no decoy expected for discarded rule")
+				t.Fatal("invalid decoy must not be selected")
+			}
+			if len(bad.Errors) == 0 || !strings.Contains(strings.Join(bad.Errors, "\n"), "decoy_response") {
+				t.Fatalf("decoy error must be recorded in Result.Errors: %v", bad.Errors)
 			}
 			good := m.Match(Event{Method: "GET", Path: "/good"}, nil)
 			if !hitHas(good, "good-sibling") {
@@ -137,6 +143,61 @@ func TestInvalidDecoyDiscardsOnlyThatRule(t *testing.T) {
 				t.Fatalf("sibling decoy=%v", good.Decoy)
 			}
 		})
+	}
+}
+
+func TestBadRegexWithInvalidDecoyRejectsNewStrict(t *testing.T) {
+	// Same fail-closed behaviour as main: a broken regex rejects the pack
+	// under NewStrict even when decoy_response is also invalid.
+	raw, err := json.Marshal(map[string]any{
+		"pack_version": 1,
+		"created_at":   "2026-01-01T00:00:00Z",
+		"rules": []map[string]any{{
+			"id": "broken-regex-and-decoy", "rev": 1,
+			"cve": []string{"CVE-2099-0099"}, "title": "t",
+			"kind": "probe", "confidence": "high", "service": "http",
+			"requires": []any{},
+			"all": []map[string]any{
+				{"field": "path", "op": "regex", "value": "["},
+			},
+			"decoy_response": map[string]any{
+				"status":  200,
+				"headers": map[string]any{"Content-Type": "text/plain"},
+				"body":    "x",
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := ParsePack(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStrict(pack); err == nil {
+		t.Fatal("NewStrict must reject broken regex even with invalid decoy_response")
+	}
+	// Control: same broken regex without decoy_response also fails.
+	raw2, err := json.Marshal(map[string]any{
+		"pack_version": 1,
+		"created_at":   "2026-01-01T00:00:00Z",
+		"rules": []map[string]any{{
+			"id": "broken-regex-only", "rev": 1,
+			"cve": []string{"CVE-2099-0099"}, "title": "t",
+			"kind": "probe", "confidence": "high", "service": "http",
+			"requires": []any{},
+			"all":      []map[string]any{{"field": "path", "op": "regex", "value": "["}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack2, err := ParsePack(raw2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStrict(pack2); err == nil {
+		t.Fatal("control: NewStrict must reject broken regex without decoy")
 	}
 }
 

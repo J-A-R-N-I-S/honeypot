@@ -97,6 +97,7 @@ type compiledRule struct {
 	requires             []string
 	all, any             []compiledCond
 	decoy                *DecoyResponse
+	decoyErr             string // invalid decoy_response; decoy stays nil, rule still matches
 	skip                 bool
 	skipErr              string
 }
@@ -152,18 +153,16 @@ func compilePack(pack *Pack, strict bool) (*Matcher, error) {
 			confidence: r.Confidence,
 			requires:   append([]string(nil), r.Requires...),
 		}
-		// Invalid decoy_response discards only this rule; the pack (and
-		// NewStrict) still succeeds. Signature / regex / other pack errors
-		// stay fail-closed as before.
+		// Invalid decoy_response drops only the answer (decoy stays nil).
+		// The rule still compiles and matches; Match records decoyErr in
+		// Result.Errors. Condition / regex failures stay fail-closed.
 		if len(r.DecoyRaw) > 0 {
 			decoy, err := ParseDecoyResponse(r.DecoyRaw)
 			if err != nil {
-				cr.skip = true
-				cr.skipErr = fmt.Sprintf("cve rule decoy_response error for %s: %v", r.ID, err)
-				m.rules = append(m.rules, cr)
-				continue
+				cr.decoyErr = fmt.Sprintf("cve rule decoy_response error for %s: %v", r.ID, err)
+			} else {
+				cr.decoy = decoy
 			}
-			cr.decoy = decoy
 		}
 		var bad string
 		cr.all, bad = compileConds(r.All, r.ID)
@@ -281,6 +280,9 @@ func (m *Matcher) Match(ev Event, capabilities []string) Result {
 	hay := &hayCache{ev: ev}
 	var res Result
 	for _, r := range m.rules {
+		if r.decoyErr != "" {
+			res.Errors = append(res.Errors, r.decoyErr)
+		}
 		if r.skip {
 			res.Errors = append(res.Errors, r.skipErr)
 			continue

@@ -8,7 +8,7 @@ import (
 )
 
 // Headers typed as a JSON object must not fail Verify of the whole pack —
-// only that rule is discarded; a sibling rule stays matchable.
+// the answer is dropped, but the rule still matches; a sibling stays active.
 func TestVerifyKeepsPackWhenDecoyHeadersNotArray(t *testing.T) {
 	ResetForTest()
 	t.Cleanup(ResetForTest)
@@ -42,12 +42,15 @@ func TestVerifyKeepsPackWhenDecoyHeadersNotArray(t *testing.T) {
 	sig := signPack(t, k.Priv, body)
 	vr, err := Verify(body, sig, k.ID, hdrVer(77), k.keys())
 	if err != nil {
-		t.Fatalf("Verify must succeed (invalid decoy is per-rule): %v", err)
+		t.Fatalf("Verify must succeed (invalid decoy is per-rule answer): %v", err)
 	}
 	ForceActivate(vr, "")
 	bad := Matcher().Match(cvematch.Event{Method: "GET", Path: "/bad-shape"}, nil)
-	if len(bad.Hits) != 0 {
-		t.Fatalf("bad decoy rule must be discarded, hits=%v", bad.Hits)
+	if len(bad.Hits) != 1 || bad.Hits[0].RuleID != "bad-headers-shape" {
+		t.Fatalf("rule must still match, hits=%v", bad.Hits)
+	}
+	if bad.Decoy != nil {
+		t.Fatalf("invalid decoy must be nil, got %#v", bad.Decoy)
 	}
 	good := Matcher().Match(cvematch.Event{Method: "GET", Path: "/good-shape"}, nil)
 	if len(good.Hits) != 1 || good.Hits[0].RuleID != "good-shape" {

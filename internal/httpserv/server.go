@@ -288,14 +288,15 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 }
 
 // writeDecoyResponse sends a validated static decoy_response verbatim (no
-// templates, no request substitution). Cache-Control and
-// X-Content-Type-Options from the default answer stay unless the rule sets
-// them. Set-Cookie is never sent. Status 204/205/304 never get a body.
-// HEAD omits the body (same as the default path; net/http.Server also strips
-// HEAD bodies via response.bodyAllowed).
+// templates, no request substitution). Cache-Control, X-Content-Type-Options
+// and Referrer-Policy from the default answer stay unless the rule sets them.
+// Content-Type is not forced (the rule may set it). Set-Cookie is never sent.
+// Status 204/205/304 never get a body. HEAD omits the body (same as the
+// default path; net/http.Server also strips HEAD bodies via response.bodyAllowed).
 func writeDecoyResponse(w http.ResponseWriter, method string, d *cvematch.DecoyResponse) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	seen := map[string]bool{}
 	for _, h := range d.Headers {
 		if strings.EqualFold(h.Name, "Set-Cookie") {

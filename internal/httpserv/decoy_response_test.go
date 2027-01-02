@@ -150,8 +150,38 @@ func TestDecoySwitchOnSendsExactResponse(t *testing.T) {
 	if rr.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("missing Cache-Control")
 	}
+	if rr.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing Referrer-Policy default, got %q", rr.Header().Get("Referrer-Policy"))
+	}
 	if rr.Header().Get("Set-Cookie") != "" {
 		t.Fatal("Set-Cookie must not be sent")
+	}
+}
+
+func TestDecoyReferrerPolicyDefaultAndOverride(t *testing.T) {
+	t.Setenv(DecoyResponsesEnv, "1")
+	activateDecoyPack(t, 96, []map[string]any{
+		decoyRule("decoy-ref-default", "/decoy-ref-default", validDecoy(200, "ok")),
+		decoyRule("decoy-ref-override", "/decoy-ref-override", validDecoy(200, "ok",
+			[2]string{"Referrer-Policy", "same-origin"},
+		)),
+	})
+	s := &Server{Report: func(queue.Event) {}}
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/decoy-ref-default", nil)
+	req.RemoteAddr = "203.0.113.15:5"
+	s.handle(rr, req)
+	if rr.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("default Referrer-Policy=%q", rr.Header().Get("Referrer-Policy"))
+	}
+
+	rr2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/decoy-ref-override", nil)
+	req2.RemoteAddr = "203.0.113.15:6"
+	s.handle(rr2, req2)
+	if rr2.Header().Get("Referrer-Policy") != "same-origin" {
+		t.Fatalf("overridden Referrer-Policy=%q", rr2.Header().Get("Referrer-Policy"))
 	}
 }
 
@@ -220,9 +250,10 @@ func TestDecoyInvalidRulesFallBackKeepPack(t *testing.T) {
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			ruleID := "bad-" + tc.name
 			activateDecoyPack(t, 150+i, []map[string]any{
 				{
-					"id": "bad-" + tc.name, "rev": 1,
+					"id": ruleID, "rev": 1,
 					"cve": []string{"CVE-2099-7002"}, "title": "t",
 					"kind": "probe", "confidence": "high", "service": "http",
 					"requires":       []any{},
@@ -232,7 +263,9 @@ func TestDecoyInvalidRulesFallBackKeepPack(t *testing.T) {
 				decoyRule("good-"+tc.name, "/good-"+tc.name, validDecoy(203, "sibling-ok", [2]string{"X-Ok", "1"})),
 			})
 
-			s := &Server{Report: func(queue.Event) {}}
+			buf := captureLog(t)
+			var got queue.Event
+			s := &Server{Report: func(ev queue.Event) { got = ev }}
 			rrBad := httptest.NewRecorder()
 			reqBad := httptest.NewRequest(http.MethodGet, "/bad-"+tc.name, nil)
 			reqBad.RemoteAddr = "203.0.113.20:6"
@@ -243,6 +276,13 @@ func TestDecoyInvalidRulesFallBackKeepPack(t *testing.T) {
 			}
 			if rrBad.Header().Get("Set-Cookie") != "" {
 				t.Fatal("Set-Cookie must not appear")
+			}
+			if len(cveHitLines(buf.String())) != 1 {
+				t.Fatalf("want one cve hit for invalid-decoy rule, log=%q", buf.String())
+			}
+			hits, _ := got.Raw["cve_hits"].([]map[string]any)
+			if len(hits) != 1 || hits[0]["rule"] != ruleID {
+				t.Fatalf("cve_hits=%v want rule %s", hits, ruleID)
 			}
 
 			rrGood := httptest.NewRecorder()
@@ -345,7 +385,7 @@ func TestDecoyHeadHasNoBodyViaHandler(t *testing.T) {
 }
 
 func TestDecoySetCookieNeverSentEvenIfPresent(t *testing.T) {
-	// Validation must reject Set-Cookie (rule discarded → default page).
+	// Validation rejects Set-Cookie → answer dropped, rule still matches, default page.
 	t.Setenv(DecoyResponsesEnv, "1")
 	activateDecoyPack(t, 213, []map[string]any{
 		{
@@ -361,7 +401,9 @@ func TestDecoySetCookieNeverSentEvenIfPresent(t *testing.T) {
 			},
 		},
 	})
-	s := &Server{Report: func(queue.Event) {}}
+	buf := captureLog(t)
+	var got queue.Event
+	s := &Server{Report: func(ev queue.Event) { got = ev }}
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/cookie", nil)
 	req.RemoteAddr = "203.0.113.42:11"
@@ -373,6 +415,13 @@ func TestDecoySetCookieNeverSentEvenIfPresent(t *testing.T) {
 		t.Fatal("Set-Cookie decoy must be discarded, not served")
 	}
 	if rr.Body.String() != s.pageFor("203.0.113.42") {
-		t.Fatal("expected default page after discarding Set-Cookie decoy rule")
+		t.Fatal("expected default page after dropping Set-Cookie decoy answer")
+	}
+	if len(cveHitLines(buf.String())) != 1 {
+		t.Fatalf("rule must still log a cve hit: %q", buf.String())
+	}
+	hits, _ := got.Raw["cve_hits"].([]map[string]any)
+	if len(hits) != 1 || hits[0]["rule"] != "cookie-rule" {
+		t.Fatalf("cve_hits=%v", hits)
 	}
 }
