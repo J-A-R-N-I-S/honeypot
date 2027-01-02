@@ -43,6 +43,9 @@ type Rule struct {
 	Requires   []string    `json:"requires"`
 	All        []Condition `json:"all"`
 	Any        []Condition `json:"any"`
+	// DecoyRaw holds optional decoy_response JSON. Parsed per rule so a wrong
+	// type (e.g. headers as object) cannot fail the whole pack Unmarshal.
+	DecoyRaw json.RawMessage `json:"decoy_response,omitempty"`
 }
 
 // Condition is one field/op/value check.
@@ -75,7 +78,10 @@ type Hit struct {
 
 // Result is the match outcome.
 type Result struct {
-	Hits   []Hit
+	Hits []Hit
+	// Decoy is the first matching rule's validated decoy_response in pack
+	// order (not hit sort order). Nil when no matching rule has one.
+	Decoy  *DecoyResponse
 	Errors []string
 }
 
@@ -90,6 +96,7 @@ type compiledRule struct {
 	cve                  []string
 	requires             []string
 	all, any             []compiledCond
+	decoy                *DecoyResponse
 	skip                 bool
 	skipErr              string
 }
@@ -144,6 +151,19 @@ func compilePack(pack *Pack, strict bool) (*Matcher, error) {
 			kind:       r.Kind,
 			confidence: r.Confidence,
 			requires:   append([]string(nil), r.Requires...),
+		}
+		// Invalid decoy_response discards only this rule; the pack (and
+		// NewStrict) still succeeds. Signature / regex / other pack errors
+		// stay fail-closed as before.
+		if len(r.DecoyRaw) > 0 {
+			decoy, err := ParseDecoyResponse(r.DecoyRaw)
+			if err != nil {
+				cr.skip = true
+				cr.skipErr = fmt.Sprintf("cve rule decoy_response error for %s: %v", r.ID, err)
+				m.rules = append(m.rules, cr)
+				continue
+			}
+			cr.decoy = decoy
 		}
 		var bad string
 		cr.all, bad = compileConds(r.All, r.ID)
@@ -284,6 +304,10 @@ func (m *Matcher) Match(ev Event, capabilities []string) Result {
 				Kind:       r.kind,
 				Confidence: r.confidence,
 			})
+			// First matching rule in pack order with a decoy wins.
+			if res.Decoy == nil && r.decoy != nil {
+				res.Decoy = r.decoy
+			}
 		}
 	}
 	sort.Slice(res.Hits, func(i, j int) bool {

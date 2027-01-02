@@ -94,6 +94,7 @@ Needs bind rights for :22 / :23 (root or `cap_net_bind_service`).
 | `SSH_SERVER_VERSION` | no | per-install pick, see [SSH identification string](#ssh-identification-string) |
 | `CONFIG_CACHE_PATH` | no | `/var/lib/jarnis-honeypot/config.json` (`off` disables the cache) |
 | `JARNIS_API_FALLBACK_IP` | no | `<server-ip>` (`off` disables), see [Startup and offline behaviour](#startup-and-offline-behaviour) |
+| `JARNIS_DECOY_RESPONSES` | no | off — set to exactly `1` to serve static `decoy_response` bodies from signed CVE rule packs; any other value leaves the default login page |
 
 API URL, honeypot ID and poll interval come from JARNIS — do not set them on the container.
 

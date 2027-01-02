@@ -225,8 +225,8 @@ func TestDecoyInvalidRulesFallBackKeepPack(t *testing.T) {
 					"id": "bad-" + tc.name, "rev": 1,
 					"cve": []string{"CVE-2099-7002"}, "title": "t",
 					"kind": "probe", "confidence": "high", "service": "http",
-					"requires": []any{},
-					"all":      []map[string]any{{"field": "path", "op": "eq", "value": "/bad-" + tc.name}},
+					"requires":       []any{},
+					"all":            []map[string]any{{"field": "path", "op": "eq", "value": "/bad-" + tc.name}},
 					"decoy_response": tc.decoy,
 				},
 				decoyRule("good-"+tc.name, "/good-"+tc.name, validDecoy(203, "sibling-ok", [2]string{"X-Ok", "1"})),
@@ -283,9 +283,10 @@ func TestDecoyNoBodyFor204205304(t *testing.T) {
 
 func TestDecoyLoggingMatchesStandard(t *testing.T) {
 	rule := decoyRule("decoy-log", "/decoy-log", validDecoy(404, "x", [2]string{"Content-Type", "text/plain"}))
+	const packVer = 210
 
 	t.Setenv(DecoyResponsesEnv, "")
-	activateDecoyPack(t, 210, []map[string]any{rule})
+	activateDecoyPack(t, packVer, []map[string]any{rule})
 	bufOff := captureLog(t)
 	var evOff queue.Event
 	reqOff := httptest.NewRequest(http.MethodGet, "/decoy-log", nil)
@@ -294,7 +295,7 @@ func TestDecoyLoggingMatchesStandard(t *testing.T) {
 	offLines := cveHitLines(bufOff.String())
 
 	t.Setenv(DecoyResponsesEnv, "1")
-	activateDecoyPack(t, 211, []map[string]any{rule})
+	activateDecoyPack(t, packVer, []map[string]any{rule})
 	bufOn := captureLog(t)
 	var evOn queue.Event
 	reqOn := httptest.NewRequest(http.MethodGet, "/decoy-log", nil)

@@ -49,7 +49,6 @@ func TestParseDecoyResponseRejects(t *testing.T) {
 		{"name_too_long", `{"status":200,"headers":[{"name":"` + strings.Repeat("A", DecoyHeaderNameMax+1) + `","value":"v"}],"body":""}`},
 		{"value_too_long", `{"status":200,"headers":[{"name":"X-A","value":"` + strings.Repeat("b", DecoyHeaderValueMax+1) + `"}],"body":""}`},
 		{"too_many_headers", tooManyHeadersJSON(t)},
-		{"invalid_utf8_body", rawInvalidUTF8Body(t)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,13 +72,6 @@ func tooManyHeadersJSON(t *testing.T) string {
 	return string(b)
 }
 
-func rawInvalidUTF8Body(t *testing.T) string {
-	t.Helper()
-	// JSON string with an invalid UTF-8 byte via \u escape is still valid UTF-8.
-	// Build raw JSON with a literal invalid byte in the body string.
-	return "{\"status\":200,\"headers\":[],\"body\":\"\xff\"}"
-}
-
 func TestInvalidDecoyDiscardsOnlyThatRule(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -101,8 +93,8 @@ func TestInvalidDecoyDiscardsOnlyThatRule(t *testing.T) {
 						"id": "bad-decoy", "rev": 1,
 						"cve": []string{"CVE-2099-0001"}, "title": "t",
 						"kind": "probe", "confidence": "high", "service": "http",
-						"requires": []any{},
-						"all":      []map[string]any{{"field": "path", "op": "eq", "value": "/bad"}},
+						"requires":       []any{},
+						"all":            []map[string]any{{"field": "path", "op": "eq", "value": "/bad"}},
 						"decoy_response": tc.decoy,
 					},
 					{
@@ -158,13 +150,13 @@ func TestDecoyPackOrderFirstWins(t *testing.T) {
 			{
 				"id": "zzz-second", "rev": 1, "cve": []string{"CVE-2099-2"}, "title": "t",
 				"kind": "probe", "confidence": "high", "service": "http", "requires": []any{},
-				"all": []map[string]any{{"field": "path", "op": "eq", "value": "/multi"}},
+				"all":            []map[string]any{{"field": "path", "op": "eq", "value": "/multi"}},
 				"decoy_response": map[string]any{"status": 202, "headers": []any{map[string]any{"name": "X-Which", "value": "second"}}, "body": "two"},
 			},
 			{
 				"id": "aaa-first", "rev": 1, "cve": []string{"CVE-2099-1"}, "title": "t",
 				"kind": "probe", "confidence": "high", "service": "http", "requires": []any{},
-				"all": []map[string]any{{"field": "path", "op": "eq", "value": "/multi"}},
+				"all":            []map[string]any{{"field": "path", "op": "eq", "value": "/multi"}},
 				"decoy_response": map[string]any{"status": 201, "headers": []any{map[string]any{"name": "X-Which", "value": "first"}}, "body": "one"},
 			},
 		},

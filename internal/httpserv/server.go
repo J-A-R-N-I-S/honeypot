@@ -10,6 +10,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/textproto"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +23,19 @@ import (
 	"github.com/j-a-r-n-i-s/honeypot/internal/queue"
 	"github.com/j-a-r-n-i-s/honeypot/internal/rulepack"
 )
+
+// DecoyResponsesEnv enables static CVE decoy_response replies when set to
+// exactly DecoyResponsesOn ("1"). Any other value (including unset) keeps the
+// historical default login-page behaviour.
+const (
+	DecoyResponsesEnv = "JARNIS_DECOY_RESPONSES"
+	DecoyResponsesOn  = "1"
+)
+
+// DecoyResponsesEnabled reports whether Köder-Antworten are on.
+func DecoyResponsesEnabled() bool {
+	return os.Getenv(DecoyResponsesEnv) == DecoyResponsesOn
+}
 
 // Active CVE matcher comes from rulepack (base at boot; portal packs swap via
 // atomic.Pointer). Hits become one `http cve hit` log line each and
@@ -252,6 +267,11 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if DecoyResponsesEnabled() && cveRes.Decoy != nil {
+		writeDecoyResponse(w, r.Method, cveRes.Decoy)
+		return
+	}
+
 	page := s.pageFor(src)
 	if r.Method == http.MethodPost || user != "" {
 		page = injectError(page)
@@ -265,6 +285,34 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		_, _ = io.WriteString(w, page)
 	}
+}
+
+// writeDecoyResponse sends a validated static decoy_response verbatim (no
+// templates, no request substitution). Cache-Control and
+// X-Content-Type-Options from the default answer stay unless the rule sets
+// them. Set-Cookie is never sent. Status 204/205/304 never get a body.
+// HEAD omits the body (same as the default path; net/http.Server also strips
+// HEAD bodies via response.bodyAllowed).
+func writeDecoyResponse(w http.ResponseWriter, method string, d *cvematch.DecoyResponse) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	seen := map[string]bool{}
+	for _, h := range d.Headers {
+		if strings.EqualFold(h.Name, "Set-Cookie") {
+			continue
+		}
+		canon := textproto.CanonicalMIMEHeaderKey(h.Name)
+		if !seen[canon] {
+			w.Header().Del(canon)
+			seen[canon] = true
+		}
+		w.Header().Add(h.Name, h.Value)
+	}
+	w.WriteHeader(d.Status)
+	if cvematch.NoBodyStatus(d.Status) || method == http.MethodHead {
+		return
+	}
+	_, _ = io.WriteString(w, d.Body)
 }
 
 func extractCreds(r *http.Request) (user, pass string) {
